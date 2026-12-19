@@ -151,6 +151,38 @@ void check_typed_pipeline(std::string input) {
 
 }  // namespace
 
+TEST(ReaderWhitespaceMode, DirectSchemaFallbackRetainsErrorsAndNestedPaths) {
+  struct Profile {
+    hosq::Field<"name", hosq::types::String> name;
+    hosq::Field<"roles", hosq::types::Array<hosq::types::String>> roles;
+    hosq::Default<"active", hosq::types::Bool> active{true};
+  };
+
+  for (std::string_view input : {
+           R"({"name":"Alice","roles":["a",false]})",
+           "{\n  \"roles\" : [ \"user\", 5 ],\n  \"name\": \"n\" }",
+           R"({"roles":["a"],"name":"A","name":"B"})",
+           R"({"name":"bad\q","roles":[]})",
+           R"({"name":"A","roles":["b"]} trailing)",
+           "{\r\n \"roles\": [\n\t\"x\", \"y\" ]",
+       }) {
+    SCOPED_TRACE(input);
+    hosq::Document<Profile> automatic;
+    hosq::Document<Profile> explicit_mode;
+    automatic.assign(input);
+    explicit_mode.assign(input);
+    const auto actual = hosq::parse<DefaultReader>(automatic);
+    const auto expected = input.find('\n') == std::string_view::npos
+                              ? hosq::parse<CompactReader>(explicit_mode)
+                              : hosq::parse<PrettyReader>(explicit_mode);
+    ASSERT_TRUE(expected);
+    EXPECT_EQ(actual.code, expected.code);
+    EXPECT_EQ(actual.detail, expected.detail);
+    EXPECT_EQ(actual.offset, expected.offset);
+    EXPECT_EQ(actual.path, expected.path);
+  }
+}
+
 TEST(ReaderWhitespaceMode, AllModesAcceptCompactPrettyAndMixedWhitespace) {
   for (std::string input : {
            R"({"a":[1,2,{"b":false}],"c":null})",

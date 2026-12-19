@@ -20,13 +20,13 @@ using DirectValuePipeline = std::remove_cvref_t<decltype(encode::value)>;
 
 // Shared eligibility check for writers that emit typed objects directly.
 // Each writer supplies its literal-key rule and whether it can emit null.
-// A custom pipeline anywhere in the tree must keep the ordinary encoder.
-template <auto AcceptKey, bool AllowNull>
+// Only writers that emit a format-specific step may opt into it.
+template <class W, auto AcceptKey, bool AllowNull, template <class> class... ExtraSteps>
 struct DirectObject {
   template <class T>
   static consteval auto accepts() -> bool {
     using U = std::remove_cvref_t<T>;
-    if constexpr (!ObjectSchemaT<U>) {
+    if constexpr (!ObjectSchemaT<U> || !NativeValueEncoder<W>) {
       return false;
     } else {
       using Tuple = decltype(detail::as_tuple(std::declval<const U&>()));
@@ -68,16 +68,22 @@ struct DirectObject {
   template <class E>
   static consteval auto element() -> bool {
     using U = std::remove_cvref_t<E>;
-    if constexpr (!ElemT<U>)
+    if constexpr (!ElemT<U>) {
       return false;
-    else if constexpr (std::same_as<typename U::encoder_type, DirectValuePipeline>)
-      return storage<typename U::storage_type>();
-    else
-      return EncoderStep<typename U::encoder_type>::value;
+    } else {
+      using Storage = typename U::storage_type;
+      using Encoder = typename U::encoder_type;
+      if constexpr (!IdentityInput<Storage> || CustomPipeline<W, Encoder, Storage>)
+        return false;
+      else if constexpr (ValuePipelineT<Encoder>)
+        return storage<Storage>();
+      else
+        return EncoderStep<Encoder>::value;
+    }
   }
 
   template <class Step>
-  struct Supported : std::false_type {};
+  struct Supported : std::bool_constant<(is_specialization_v<Step, ExtraSteps> || ...)> {};
 
   template <class E>
   struct Supported<encode::detail::TypedArrayImpl<E>>
@@ -89,9 +95,8 @@ struct DirectObject {
   template <class K, class V>
   struct Supported<encode::detail::TypedMappingImpl<K, V>>
       : std::bool_constant<WriterText<typename K::storage_type> &&
-                           WriterText<typename V::storage_type> &&
-                           std::same_as<typename K::encoder_type, DirectValuePipeline> &&
-                           std::same_as<typename V::encoder_type, DirectValuePipeline>> {};
+                           WriterText<typename V::storage_type> && DefaultValueElement<W, K> &&
+                           DefaultValueElement<W, V>> {};
 
   template <class Enc>
   struct EncoderStep : std::false_type {};

@@ -147,7 +147,7 @@ doc.<span class="fn">reset</span>();
 std::cout &lt;&lt; doc-&gt;name &lt;&lt; '\n';
 </code></pre>
 </figure>
-<p>For input already in memory, replace the file read with <code>doc.assign(json_text)</code>. See <a href="document.html">Document ownership and storage →</a></p>
+<p>Already have JSON in memory? Replace the file read with <code>doc.assign(json_text)</code> to copy the bytes, or <a href="document.html#move-input">move a string</a> you no longer need. The <code>parse</code> call stays the same.</p>
 <h2 id="storage">7. What to do next</h2>
 <ul>
   <li><a href="api.html#scalars">Choose field types</a> shared across formats.</li>

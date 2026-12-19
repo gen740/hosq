@@ -90,6 +90,58 @@ TEST(YamlReader, FlowSyntaxAndQuotedStrings) {
   EXPECT_FALSE(*doc.flag);
 }
 
+TEST(YamlReader, FlowSeparatorsPreserveCollectionEndsAndEmptyValues) {
+  constexpr std::string_view input =
+      "items: [ {}, [], {x: ,}, # trailing comma\n"
+      "  ]\n"
+      "tail: 7\n";
+  Document<> doc;
+  doc.assign(input);
+  ASSERT_FALSE(parse<yaml::Reader<>>(doc));
+  const auto items = doc.view()["items"];
+  ASSERT_EQ(items.size(), 3U);
+  EXPECT_TRUE(items[0].is<DomKind::Object>());
+  EXPECT_TRUE(items[1].is<DomKind::Array>());
+  EXPECT_TRUE(items[2]["x"].is<DomKind::Null>());
+  EXPECT_EQ(doc.view()["tail"], 7);
+
+  yaml::Reader<> reader;
+  yaml::Reader<>::state_type state;
+  reader.reset(state, input);
+  std::string closes;
+  while (reader.next_token(state)) {
+    const auto token = reader.current_token(state);
+    if (token.type == TokenType::End) break;
+    if (token.type == TokenType::ArrayEnd || token.type == TokenType::ObjectEnd) {
+      if (token.length == 0) {
+        EXPECT_EQ(token.offset, input.size());
+      } else {
+        closes.append(input.substr(token.offset, token.length));
+      }
+    }
+  }
+  EXPECT_FALSE(state.failure);
+  EXPECT_EQ(closes, "}]}]");
+}
+
+TEST(YamlReader, IndentlessSequenceRestoresSiblingAfterEmptyItem) {
+  constexpr std::string_view input =
+      "items: &list\n"
+      "- {x: 1}\n"
+      "- # empty last item\n"
+      "again: *list\n"
+      "tail: 2\n";
+  Document<> doc;
+  doc.assign(input);
+  ASSERT_FALSE(parse<yaml::Reader<>>(doc));
+  const auto root = doc.view();
+  ASSERT_EQ(root["items"].size(), 2U);
+  EXPECT_EQ(root["items"][0]["x"], 1);
+  EXPECT_TRUE(root["items"][1].is<DomKind::Null>());
+  EXPECT_EQ(root["again"], root["items"]);
+  EXPECT_EQ(root["tail"], 2);
+}
+
 TEST(YamlReader, ShuffledTypedArraysPreserveNumericFallbacks) {
   struct Doc {
     hosq::Default<"label", cursor_test::Text> label{""};
@@ -118,6 +170,44 @@ label: row
   EXPECT_TRUE(empty.nums->empty());
   EXPECT_TRUE(
       hosq::detail::parse_value<yaml::Reader<>>(rejected, "nums: [1, 9223372036854775808]\n"));
+}
+
+TEST(YamlReader, ShuffledDocumentArraysResumeAfterTaggedValuesAndAliases) {
+  struct Row {
+    Field<"id", types::Int64> id;
+    Field<"names", types::Array<types::String>> names;
+    Field<"flag", types::Bool> flag;
+  };
+
+  struct Records {
+    Field<"rows", types::Array<Row>> rows;
+    Field<"tail", types::Int64> tail;
+  };
+
+  Document<Records> doc;
+  doc.assign(R"(rows:
+- names: [&name "a\nb", !!str 42, *name]
+  flag: true
+  id: 1
+- flag: false
+  names: ["", "second"]
+  id: 2
+tail: 3
+)");
+  ASSERT_FALSE(parse<yaml::Reader<>>(doc));
+  ASSERT_EQ(doc->rows->size(), 2U);
+  const auto& first = doc->rows->front();
+  const auto& second = doc->rows->back();
+  ASSERT_EQ(first.names->size(), 3U);
+  EXPECT_EQ((*first.names)[0], "a\nb");
+  EXPECT_EQ((*first.names)[1], "42");
+  EXPECT_EQ((*first.names)[2], "a\nb");
+  EXPECT_TRUE(*first.flag);
+  ASSERT_EQ(second.names->size(), 2U);
+  EXPECT_EQ((*second.names)[1], "second");
+  EXPECT_FALSE(*second.flag);
+  EXPECT_EQ(*second.id, 2);
+  EXPECT_EQ(*doc->tail, 3);
 }
 
 TEST(YamlReader, CompactFlowPairsPreserveKeyBindings) {
@@ -241,6 +331,33 @@ TEST(YamlReader, TapePreservesResolvedScalarsAndPooledAliasSpans) {
   ASSERT_TRUE(reader.next_token(state));
   ASSERT_TRUE(reader.read_semantic(state, number));
   EXPECT_EQ(std::get<std::uint64_t>(number.value), std::numeric_limits<std::uint64_t>::max());
+}
+
+TEST(YamlReader, LargePooledScalarsKeepTheirFullLengthAndFollowingAliases) {
+  using Reader = yaml::Reader<>;
+  constexpr std::size_t limit = std::numeric_limits<std::uint16_t>::max();
+  for (const auto length : {limit - 1, limit, limit + 1, 2 * limit}) {
+    const std::string text(length - 1, 'x');
+    const auto input = "[&s \"" + text + R"(\n", &i !!int "\x34\x32", *s, *i, "a\tb"])";
+    Reader reader;
+    Reader::state_type state;
+    reader.reset(state, input);
+    ASSERT_FALSE(state.failure);
+    ASSERT_TRUE(reader.next_token(state));
+    std::string decoded;
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_TRUE(reader.next_token(state));
+      ASSERT_TRUE(reader.read_string(state, decoded));
+      EXPECT_EQ(decoded, text + '\n');
+      ASSERT_TRUE(reader.next_token(state));
+      SemanticNumber number;
+      ASSERT_TRUE(reader.read_semantic(state, number));
+      EXPECT_EQ(std::get<std::int64_t>(number.value), 42);
+    }
+    ASSERT_TRUE(reader.next_token(state));
+    ASSERT_TRUE(reader.read_string(state, decoded));
+    EXPECT_EQ(decoded, "a\tb");
+  }
 }
 
 struct ReadTaggedInteger {

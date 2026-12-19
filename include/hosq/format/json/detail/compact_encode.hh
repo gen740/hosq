@@ -17,16 +17,16 @@ class Writer;
 
 namespace compact_detail {
 
+using hosq::detail::DefaultPipeline;
+using hosq::detail::IdentityInput;
 using hosq::detail::record_encode::CompactNumber;
-using hosq::detail::record_encode::DefaultPipeline;
-using hosq::detail::record_encode::IdentityInput;
 using hosq::detail::record_encode::RecordNumbers;
 using ValuePipeline = std::remove_cv_t<decltype(encode::value)>;
 
 template <class W>
 concept NativeAdapter =
     DefaultPipeline<W, ValuePipeline> && std::same_as<typename WriterTraits<W>::compact_writer, W> &&
-    std::same_as<typename ext::EncodeValue<W>::native_adapter, ext::EncodeValue<W>>;
+    hosq::detail::NativeValueEncoder<W>;
 
 template <class W, class Row>
 consteval auto is_record() -> bool {

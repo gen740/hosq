@@ -7,17 +7,21 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory_resource>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "hosq/bytes_view.hh"
 #include "hosq/detail/conversion/utf8.hh"
+#include "hosq/detail/document_storage.hh"
 #include "hosq/detail/record_reserve.hh"
 #include "hosq/detail/semantic_record_writer.hh"
 #include "hosq/detail/semantic_writer.hh"
 #include "hosq/dom.hh"
 #include "hosq/format/detail/option.hh"
+#include "hosq/fwd.hh"
 #include "hosq/string_literal.hh"
 
 /*******************************************************************************
@@ -87,9 +91,11 @@ class Writer : public ::hosq::detail::SemanticWriter<Writer<Config, MaxOutput>, 
   using BitWidth = detail::BitWidth;
 
   struct Value {
-    std::uint64_t u = 0;
-    FType type = FType::Null;
-    BitWidth min_bit_width = BitWidth::W8;
+    // The stack initializes each slot on push. Reserving spare slots
+    // must not run a constructor for every element of a large vector.
+    std::uint64_t u;
+    FType type;
+    BitWidth min_bit_width;
 
     [[nodiscard]] auto elem_width(std::size_t buf_size, std::size_t elem_index) const noexcept
         -> BitWidth;
@@ -120,8 +126,10 @@ class Writer : public ::hosq::detail::SemanticWriter<Writer<Config, MaxOutput>, 
   template <std::floating_point T>
   HOSQ_ALWAYS_INLINE auto write_number(T value) -> bool;
 
-  template <std::integral T>
-    requires(!std::same_as<T, bool> && sizeof(T) <= 8)
+  template <class T>
+    requires((std::integral<T> && !std::same_as<T, bool> && sizeof(T) <= 8) ||
+             ((std::same_as<T, float> || std::same_as<T, double>) &&
+              MaxOutput == std::numeric_limits<std::size_t>::max()))
   HOSQ_ALWAYS_INLINE auto write_number_array(std::span<const T> values) -> bool;
 
   HOSQ_ALWAYS_INLINE auto write_boolean(bool value) -> bool;
@@ -135,6 +143,9 @@ class Writer : public ::hosq::detail::SemanticWriter<Writer<Config, MaxOutput>, 
  private:
   template <class W, auto Step>
   friend struct ::hosq::detail::semantic_record::EncodeStep;
+  friend struct ::hosq::WriterTraits<Writer>;
+
+  Writer(std::string& output, ::hosq::detail::DocumentArena::Cache* cache);
 
   template <class Row>
   void reserve_record_output(std::span<const Row> rows);
@@ -172,6 +183,8 @@ class Writer : public ::hosq::detail::SemanticWriter<Writer<Config, MaxOutput>, 
 
   void push_value(Value v);
 
+  void reserve_siblings(std::size_t count);
+
   auto before_value() -> bool;
 
   auto after_value() -> bool;
@@ -179,12 +192,18 @@ class Writer : public ::hosq::detail::SemanticWriter<Writer<Config, MaxOutput>, 
   auto create_vector(std::size_t start, std::size_t len, std::size_t step, bool typed, bool fixed,
                      const Value* keys, Value& out) -> bool;
 
+  auto create_map(std::size_t start, std::size_t count, Value& out) -> bool;
+
   void write_structure(TokenType type);
 
   std::array<Frame, MaxDepth> frames_;
   std::size_t depth_ = 0;
-  std::vector<Value> stack_;
-  std::vector<std::pair<Value, Value>> sort_scratch_;
+  // Keep a small stack and room for sorting an eight-member map inline.
+  // Both vectors release their elements before the workspace returns its blocks.
+  alignas(Value) std::array<std::byte, 48 * sizeof(Value)> local_;
+  ::hosq::detail::DocumentArena::Workspace workspace_;
+  std::pmr::vector<Value> stack_{workspace_.resource()};
+  std::pmr::vector<std::pair<Value, Value>> sort_scratch_{workspace_.resource()};
   std::array<std::size_t, 256> key_cache_{};
   bool root_ = false;
 };
@@ -195,7 +214,34 @@ namespace hosq {
 
 template <auto D, std::size_t O>
 struct WriterTraits<flexbuffers::Writer<D, O>> {
+  template <class T>
+  static void reserve_elements(flexbuffers::Writer<D, O>& writer, std::span<const T> values)
+    requires(flexbuffers::Writer<D, O>::unbounded_output)
+  {
+    if (values.size() <= (1U << 20)) writer.reserve_siblings(values.size());
+  }
+
+  template <class K, class V, std::size_t N>
+  static void reserve_elements(flexbuffers::Writer<D, O>& writer,
+                               const MappingValue<K, V, N>& entries)
+    requires(flexbuffers::Writer<D, O>::unbounded_output)
+  {
+    if (entries.size() <= (1U << 19)) writer.reserve_siblings(2 * entries.size());
+  }
+
+  static auto with_workspace(std::string& output, detail::DocumentArena::Cache& cache)
+      -> flexbuffers::Writer<D, O> {
+    return flexbuffers::Writer<D, O>(output, &cache);
+  }
+
+  template <class T>
+  static constexpr auto document_size_hint(std::size_t n, const T&) noexcept -> std::size_t {
+    if constexpr (O != std::numeric_limits<std::size_t>::max()) return 0;
+    return n + n / 64 + 256;
+  }
+
   using native_record_traits = WriterTraits;
+  using native_record_views = WriterTraits;
   static constexpr Format format = Format::flexbuffers;
   static constexpr bool is_binary_format = true;
 
@@ -286,8 +332,13 @@ inline auto Writer<Config, MaxOutput>::Value::packed_type(BitWidth parent_bw) co
 }
 
 template <auto Config, std::size_t MaxOutput>
-inline Writer<Config, MaxOutput>::Writer(std::string& output) : Base(output) {
-  stack_.reserve(64);
+inline Writer<Config, MaxOutput>::Writer(std::string& output) : Writer(output, nullptr) {}
+
+template <auto Config, std::size_t MaxOutput>
+inline Writer<Config, MaxOutput>::Writer(std::string& output,
+                                         ::hosq::detail::DocumentArena::Cache* cache)
+    : Base(output), workspace_(local_, cache) {
+  stack_.reserve(32);
 }
 
 template <auto Config, std::size_t MaxOutput>
@@ -381,8 +432,10 @@ HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::write_number(T value) -> bool
 }
 
 template <auto Config, std::size_t MaxOutput>
-template <std::integral T>
-  requires(!std::same_as<T, bool> && sizeof(T) <= 8)
+template <class T>
+  requires((std::integral<T> && !std::same_as<T, bool> && sizeof(T) <= 8) ||
+           ((std::same_as<T, float> || std::same_as<T, double>) &&
+            MaxOutput == std::numeric_limits<std::size_t>::max()))
 HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::write_number_array(std::span<const T> values)
     -> bool {
   if (!this->ready() || !before_value()) [[unlikely]]
@@ -395,12 +448,17 @@ HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::write_number_array(std::span<
   BitWidth bw = detail::width_u(len);
   for (T value : values) {
     BitWidth ebw{};
-    if constexpr (std::is_signed_v<T>) {
+    if constexpr (std::floating_point<T>) {
+      ebw = detail::width_f(static_cast<double>(value));
+    } else if constexpr (std::is_signed_v<T>) {
       ebw = detail::width_i(static_cast<std::int64_t>(value));
     } else {
       ebw = detail::width_u(static_cast<std::uint64_t>(value));
     }
     if (ebw > bw) bw = ebw;
+    if constexpr (std::floating_point<T>) {
+      if (bw == BitWidth::W64) break;
+    }
   }
   const std::size_t w = detail::byte_width(bw);
   const std::size_t base_size = this->output_.size();
@@ -417,12 +475,21 @@ HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::write_number_array(std::span<
     with_bit_width(bw, [&]<BitWidth Width>() -> auto {
       constexpr auto ew = detail::byte_width(Width);
       for (T value : values) {
-        store_le_raw(dst, static_cast<std::uint64_t>(value), ew);
+        if constexpr (std::floating_point<T>) {
+          if constexpr (Width == BitWidth::W32)
+            store_le_raw(dst, std::bit_cast<std::uint32_t>(static_cast<float>(value)), 4);
+          else if constexpr (Width == BitWidth::W64)
+            store_le_raw(dst, std::bit_cast<std::uint64_t>(static_cast<double>(value)), 8);
+        } else {
+          store_le_raw(dst, static_cast<std::uint64_t>(value), ew);
+        }
         dst += ew;
       }
     });
-    const char elem_packed =
-        static_cast<char>(detail::pack_type(std::is_signed_v<T> ? FType::Int : FType::UInt, bw));
+    constexpr auto type = std::floating_point<T> ? FType::Float
+                          : std::is_signed_v<T>  ? FType::Int
+                                                 : FType::UInt;
+    const char elem_packed = static_cast<char>(detail::pack_type(type, bw));
     if (len != 0) std::memset(dst, elem_packed, len);
   });
   const std::size_t vloc = base_size + pad + w;
@@ -458,9 +525,15 @@ inline auto Writer<Config, MaxOutput>::write_binary(BytesView value) -> bool {
 template <auto Config, std::size_t MaxOutput>
 template <class Row>
 void Writer<Config, MaxOutput>::reserve_record_output(std::span<const Row> rows) {
-  if (!this->ready() || !::hosq::detail::record_encode::starts_with_long_text(rows)) return;
+  if (!this->ready() ||
+      (rows.size() < 128 && !::hosq::detail::record_encode::starts_with_long_text(rows)))
+    return;
   // A field can itself be the destination. Keep the original alias path.
   if (::hosq::detail::record_encode::rows_contain_output(this->output_, rows)) return;
+  // One live vector slot per finished row, plus one row being built.
+  // Reserve only for bounded batches, since encoding may stop early.
+  constexpr auto fields = std::tuple_size_v<decltype(::hosq::detail::as_tuple(rows.front()))>;
+  if (rows.size() <= (1U << 20)) stack_.reserve(stack_.size() + rows.size() + 2 * fields);
   // Maps store both key and value offsets; leave room for variable
   // alignment and slot widths. The backing buffer may still grow normally.
   ::hosq::detail::record_encode::reserve_record_hint<true>(this->output_, rows, 14);
@@ -751,6 +824,48 @@ inline auto Writer<Config, MaxOutput>::create_vector(std::size_t start, std::siz
 }
 
 template <auto Config, std::size_t MaxOutput>
+inline void Writer<Config, MaxOutput>::reserve_siblings(std::size_t count) {
+  // Each completed child occupies one slot. Allow a small nested record
+  // at the end, but avoid doubling a large stack for a known child count.
+  const auto required = stack_.size() + count;
+  const auto capacity = stack_.capacity();
+  if (required <= capacity) return;
+  // Small records often contain variable-length arrays. Give those arrays
+  // room to grow, then limit the slack retained by larger arena blocks.
+  constexpr std::size_t small_stack = std::size_t{16} * 1024 / sizeof(Value);
+  const auto growth = capacity <= small_stack ? capacity : capacity / 2;
+  stack_.reserve(std::max(capacity + growth, required + 32));
+}
+
+template <auto Config, std::size_t MaxOutput>
+inline auto Writer<Config, MaxOutput>::create_map(std::size_t start, std::size_t count, Value& out)
+    -> bool {
+  // Key offsets refer to the current output. Sort whole pairs before
+  // appending the two vectors, which can move the output buffer.
+  const char* base = this->output_.data();
+  for (std::size_t i = 1; i < count; ++i) {
+    const auto next = start + 2 * i;
+    if (std::strcmp(base + stack_[next - 2].u, base + stack_[next].u) <= 0) continue;
+    sort_scratch_.clear();
+    sort_scratch_.reserve(count);
+    for (std::size_t j = 0; j < count; ++j)
+      sort_scratch_.emplace_back(stack_[start + 2 * j], stack_[start + 2 * j + 1]);
+    std::sort(sort_scratch_.begin(), sort_scratch_.end(),
+              [base](const auto& a, const auto& b) -> bool {
+                return std::strcmp(base + a.first.u, base + b.first.u) < 0;
+              });
+    for (std::size_t j = 0; j < count; ++j) {
+      stack_[start + 2 * j] = sort_scratch_[j].first;
+      stack_[start + 2 * j + 1] = sort_scratch_[j].second;
+    }
+    break;
+  }
+  Value keys{};
+  return create_vector(start, count, 2, true, false, nullptr, keys) &&
+         create_vector(start + 1, count, 2, false, false, &keys, out);
+}
+
+template <auto Config, std::size_t MaxOutput>
 inline void Writer<Config, MaxOutput>::write_structure(TokenType type) {
   if (type == TokenType::ObjectBegin || type == TokenType::ArrayBegin) {
     if (depth_ >= MaxDepth) {
@@ -775,41 +890,10 @@ inline void Writer<Config, MaxOutput>::write_structure(TokenType type) {
       return;
     }
     const auto frame = frames_[--depth_];
-    Value result;
+    Value result{};
     if (map) {
       const std::size_t pair_count = (stack_.size() - frame.stack_start) / 2;
-      if (pair_count > 1) {
-        const char* base_ptr = this->output_.data();
-        bool sorted = true;
-        for (std::size_t i = 1; i < pair_count; ++i) {
-          if (std::strcmp(base_ptr + stack_[frame.stack_start + (i - 1) * 2].u,
-                          base_ptr + stack_[frame.stack_start + i * 2].u) > 0) {
-            sorted = false;
-            break;
-          }
-        }
-        if (!sorted) {
-          // Sort (key, value) pairs lexicographically by key.
-          sort_scratch_.clear();
-          sort_scratch_.reserve(pair_count);
-          for (std::size_t i = 0; i < pair_count; ++i) {
-            sort_scratch_.emplace_back(stack_[frame.stack_start + i * 2],
-                                       stack_[frame.stack_start + i * 2 + 1]);
-          }
-          std::sort(sort_scratch_.begin(), sort_scratch_.end(),
-                    [&](const auto& a, const auto& b) -> auto {
-                      return std::strcmp(base_ptr + a.first.u, base_ptr + b.first.u) < 0;
-                    });
-          for (std::size_t i = 0; i < pair_count; ++i) {
-            stack_[frame.stack_start + i * 2] = sort_scratch_[i].first;
-            stack_[frame.stack_start + i * 2 + 1] = sort_scratch_[i].second;
-          }
-        }
-      }
-      Value keys_vec;
-      if (!create_vector(frame.stack_start, pair_count, 2, true, false, nullptr, keys_vec)) return;
-      if (!create_vector(frame.stack_start + 1, pair_count, 2, false, false, &keys_vec, result))
-        return;
+      if (!create_map(frame.stack_start, pair_count, result)) return;
     } else {
       const std::size_t len = stack_.size() - frame.stack_start;
       if (!create_vector(frame.stack_start, len, 1, false, false, nullptr, result)) return;
@@ -856,9 +940,8 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
   const std::size_t start_out = this->output_.size();
   const std::size_t start_stack = stack_.size();
   const auto saved_cache = key_cache_;
-  this->output_.reserve(start_out + arena.size() + nodes.size() * 6 + 64);
-  stack_.reserve(start_stack + nodes.size());
-
+  if (this->output_.capacity() - start_out < 1024)
+    this->output_.reserve(start_out + arena.size() + nodes.size() * 6 + 64);
   auto write_key_str = [&](std::string_view sv) -> bool {
     if (std::memchr(sv.data(), '\0', sv.size()) != nullptr) [[unlikely]]
       return false;
@@ -943,11 +1026,12 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
         if (cur_depth >= MaxDepth) [[unlikely]]
           return false;
         const std::size_t s0 = stack_.size();
+        reserve_siblings(n.count);
         for (std::uint32_t pos = ::hosq::detail::dom_first_child(n);
              pos != ::hosq::detail::kDomNullIdx; pos = nodes[pos].next_sibling) {
           if (!self(self, pos, cur_depth + 1)) return false;
         }
-        Value result;
+        Value result{};
         if (!create_vector(s0, n.count, 1, false, false, nullptr, result)) return false;
         stack_.resize(s0);
         stack_.push_back(result);
@@ -957,6 +1041,7 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
         if (cur_depth >= MaxDepth) [[unlikely]]
           return false;
         const std::size_t s0 = stack_.size();
+        reserve_siblings(std::size_t{2} * n.count);
         for (std::uint32_t k = ::hosq::detail::dom_first_child(n);
              k != ::hosq::detail::kDomNullIdx;) {
           const std::uint32_t v = nodes[k].next_sibling;
@@ -967,37 +1052,8 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
           if (!self(self, v, cur_depth + 1)) return false;
           k = nodes[v].next_sibling;
         }
-        if (n.count > 1) {
-          const char* base_ptr = this->output_.data();
-          bool sorted = true;
-          for (std::size_t i = 1; i < n.count; ++i) {
-            if (std::strcmp(base_ptr + stack_[s0 + (i - 1) * 2].u, base_ptr + stack_[s0 + i * 2].u) >
-                0) {
-              sorted = false;
-              break;
-            }
-          }
-          if (!sorted) {
-            sort_scratch_.clear();
-            sort_scratch_.reserve(n.count);
-            for (std::size_t i = 0; i < n.count; ++i) {
-              sort_scratch_.emplace_back(stack_[s0 + i * 2], stack_[s0 + i * 2 + 1]);
-            }
-            std::sort(sort_scratch_.begin(), sort_scratch_.end(),
-                      [&](const auto& a, const auto& b) -> auto {
-                        return std::strcmp(base_ptr + a.first.u, base_ptr + b.first.u) < 0;
-                      });
-            for (std::size_t i = 0; i < n.count; ++i) {
-              stack_[s0 + i * 2] = sort_scratch_[i].first;
-              stack_[s0 + i * 2 + 1] = sort_scratch_[i].second;
-            }
-          }
-        }
-        Value keys_vec;
-        Value result;
-        if (!create_vector(s0, n.count, 2, true, false, nullptr, keys_vec) ||
-            !create_vector(s0 + 1, n.count, 2, false, false, &keys_vec, result))
-          return false;
+        Value result{};
+        if (!create_map(s0, n.count, result)) return false;
         stack_.resize(s0);
         stack_.push_back(result);
         return true;

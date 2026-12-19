@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -125,6 +126,16 @@ TEST(JsonDomReuse, OrderedScalarWidthAndFallback) {
       }
     }
   }
+}
+
+TEST(JsonDomReuse, SparseSamplesCanPrecedeDenseTail) {
+  std::string input = "[\"" + std::string(std::size_t{1024} * 1024, 'a') + "\"";
+  for (int i = 0; i < 20000; ++i) input += ",0";
+  input += ",[42]]";
+  Dom doc;
+  ASSERT_FALSE(hosq::detail::parse_value<NoJitReader>(doc, std::string_view(input)));
+  ASSERT_EQ(doc.size(), 20002u);
+  EXPECT_EQ(doc[20001].size(), 1u);
 }
 
 }  // namespace

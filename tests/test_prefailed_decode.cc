@@ -21,6 +21,18 @@ struct DispatchReader : hosq::test::JsonTokens {
   unsigned dispatch_calls = 0;
 };
 
+struct DocumentCursor : hosq::test::JsonTokens {
+  inline static unsigned attempts = 0;
+  inline static unsigned preparations = 0;
+  inline static unsigned resets = 0;
+
+  // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method)
+  void reset(state_type& state, input_type input) {
+    ++resets;
+    hosq::test::JsonTokens::reset(state, input);
+  }
+};
+
 struct ResetErrorReader : hosq::test::JsonTokens {
   inline static unsigned reset_calls = 0;
   inline static unsigned next_calls = 0;
@@ -46,6 +58,30 @@ struct ResetErrorReader : hosq::test::JsonTokens {
 }  // namespace prefailed_decode_test
 
 namespace hosq::ext {
+
+template <>
+struct EntryInput<prefailed_decode_test::DocumentCursor> {
+  using Reader = prefailed_decode_test::DocumentCursor;
+
+  template <class T>
+  auto try_decode_document(Reader& reader, Reader::state_type& state, std::string_view input,
+                           T&) const -> bool {
+    ++Reader::attempts;
+    // Simulate a partially consumed input that the backend declines.
+    static_cast<hosq::test::JsonTokens&>(reader).reset(state, input);
+    (void)reader.next_token(state);
+    return false;
+  }
+
+  template <class T>
+  auto prepare_document(Reader& reader, Reader::state_type& state, std::string_view input) const
+      -> bool {
+    ++Reader::preparations;
+    if (!input.starts_with('7')) return false;
+    static_cast<hosq::test::JsonTokens&>(reader).reset(state, input);
+    return true;
+  }
+};
 
 template <>
 struct ReaderDispatch<prefailed_decode_test::DispatchReader> {
@@ -260,6 +296,26 @@ struct ProduceSeven {
     return 7;
   }
 };
+
+TEST(PrefailedDecodeDispatch, PreparedAndResetCursorsValidateTheSuffixOnce) {
+  using R = prefailed_decode_test::DocumentCursor;
+  hosq::detail::Decoder<R> decoder;
+  Elem<step<ProduceSeven> | store::assign, noop_encoder> value;
+  R::attempts = R::preparations = R::resets = 0;
+  ObserveValue::calls = 0;
+  for (const auto input : {"7 1", "8 1"}) {
+    // Count only decoding. Error-path reconstruction uses a separate reader.
+    const auto error = decoder.decode_document(value, input, {.error_path = false});
+    EXPECT_EQ(error.code, ErrorCode::trailing_data);
+    EXPECT_EQ(error.offset, 2u);
+  }
+  EXPECT_FALSE(decoder.decode_document(value, "7"));
+  EXPECT_FALSE(decoder.decode_document(value, "8"));
+  EXPECT_EQ(ObserveValue::calls, 4u);
+  EXPECT_EQ(R::attempts, hosq::detail::use_fast_paths ? 4u : 0u);
+  EXPECT_EQ(R::preparations, R::attempts);
+  EXPECT_EQ(R::resets, hosq::detail::use_fast_paths ? 2u : 4u);
+}
 
 TEST(PrefailedDecodeDispatch, ReturnsBeforeCallingReaderDispatchHook) {
   using R = prefailed_decode_test::DispatchReader;

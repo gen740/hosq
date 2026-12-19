@@ -60,11 +60,12 @@
 <div class="table-scroll" tabindex="0" role="region" aria-label="Document operations"><table>
 <thead><tr><th scope="col">Operation</th><th scope="col">Effect</th></tr></thead>
 <tbody>
-<tr><th scope="row"><code>doc.assign(view)</code></th><td>Copy the input bytes. To transfer a <code>std::string</code>, use <code>doc.assign(std::move(text))</code>.</td></tr>
+<tr><th scope="row"><code>doc.assign(view)</code></th><td>Copy the input bytes. You can reuse the source immediately.</td></tr>
+<tr><th scope="row"><code>doc.assign(std::move(text))</code></th><td>Transfer a string. Dynamic documents append padding. <a href="document.html#move-input">Reserve space before filling the string</a> to avoid a second allocation.</td></tr>
 <tr><th scope="row"><code>doc.read(path)</code><br><code>doc.read(stream)</code></th><td>Read a binary file or consume a stream from its current position to EOF. Returns <code>std::error_code</code>. Failure clears pending input.</td></tr>
 <tr><th scope="row"><code>bool(doc)</code></th><td>True when the result can be accessed. A failed file read preserves it. A parse failure clears it.</td></tr>
-<tr><th scope="row"><code>doc.reset()</code></th><td>Discard pending input and the current result. All previous views become invalid.</td></tr>
-<tr><th scope="row"><code>doc.borrow(buffer, size)</code></th><td>Pass the full writable span and the JSON byte count. Leave <a href="document.html#writable-input">64 extra bytes</a> for padding. A fixed <code>Document&lt;StaticDom&lt;N&gt;&gt;</code> requires a fixed reader. Both DOM types accept owned bytes through <code>assign</code>.</td></tr>
+<tr><th scope="row"><code>doc.reset()</code></th><td>Discard pending input and the current result. All previous views become invalid. A typed document can <a href="document.html#reuse">reuse its arena and text mapping storage</a>.</td></tr>
+<tr><th scope="row"><code>doc.borrow(buffer, size)</code></th><td>DOM only. Pass the full writable span and the JSON byte count. Leave <a href="document.html#writable-input">64 extra bytes</a> for padding. A fixed <code>Document&lt;StaticDom&lt;N&gt;&gt;</code> requires a fixed reader. Both DOM types accept owned bytes through <code>assign</code>.</td></tr>
 </tbody></table></div>
 <p>Use <code>doc.assign(view)</code> with a DOM subtree to snapshot it for a typed <code>DomReader</code> projection. Share ownership externally with <code>std::shared_ptr&lt;hosq::Document&lt;T&gt;&gt;</code>.</p>
 <h2 id="dom-storage">DOM storage and reuse</h2>

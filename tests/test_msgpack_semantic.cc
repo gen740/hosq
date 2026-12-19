@@ -667,6 +667,40 @@ TEST(MsgpackSemantic, ShortStringsUseSameBytesAcrossStagingAndOutputLimits) {
   EXPECT_EQ(partial, msgpack_octets({0x90, 0xc5, 0x0f, 0xfb}) + binary);
 }
 
+TEST(MsgpackSemantic, IntegerMarkersUseTheSmallestExactWidth) {
+  // Scalar and DOM writers share the encoder, so compare both to wire bytes.
+  const auto check = []<class T>(T value, std::initializer_list<unsigned> octets) -> void {
+    const auto expected = msgpack_octets(octets);
+    std::string scalar;
+    msgpack::Writer writer(scalar);
+    ASSERT_TRUE(writer.write_number(value));
+    EXPECT_EQ(scalar, expected) << value;
+    auto doc = Dom::null();
+    ASSERT_TRUE(doc.root().try_set(value));
+    std::string encoded;
+    ASSERT_FALSE(dump<msgpack::Writer<>>(doc, encoded));
+    EXPECT_EQ(encoded, expected) << value;
+  };
+  check(INT64_MIN, {0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0});
+  check(-2147483649LL, {0xd3, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff});
+  check(-2147483648LL, {0xd2, 0x80, 0, 0, 0});
+  check(-32769LL, {0xd2, 0xff, 0xff, 0x7f, 0xff});
+  check(-32768LL, {0xd1, 0x80, 0});
+  check(-129LL, {0xd1, 0xff, 0x7f});
+  check(-128LL, {0xd0, 0x80});
+  check(-33LL, {0xd0, 0xdf});
+  check(-32LL, {0xe0});
+  check(127LL, {0x7f});
+  check(128LL, {0xcc, 0x80});
+  check(255ULL, {0xcc, 0xff});
+  check(256ULL, {0xcd, 1, 0});
+  check(65535ULL, {0xcd, 0xff, 0xff});
+  check(65536ULL, {0xce, 0, 1, 0, 0});
+  check(4294967295LL, {0xce, 0xff, 0xff, 0xff, 0xff});
+  check(4294967296LL, {0xcf, 0, 0, 0, 1, 0, 0, 0, 0});
+  check(UINT64_MAX, {0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff});
+}
+
 TEST(MsgpackSemantic, BulkIntegersMatchScalarAcrossWidthAndStagingBoundaries) {
   const auto check = []<class T>(std::initializer_list<T> edges) -> auto {
     for (std::size_t n : std::array<std::size_t, 8>{0, 1, 15, 16, 454, 455, 456, 1024}) {

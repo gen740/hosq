@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "hosq/detail/byte_data.hh"
+#include "hosq/detail/compiler.hh"
 #include "hosq/detail/conversion/utf8.hh"
 
 /*******************************************************************************
@@ -71,6 +72,8 @@ inline auto has_special_byte(std::uint32_t flags) -> bool;
 inline auto first_special_byte(std::uint32_t flags) -> std::size_t;
 #else
 inline auto scan_plain_block(const char* input) -> std::array<std::uint64_t, 2>;
+
+inline auto scan_plain_utf8_block(const char* input) -> std::array<std::uint64_t, 2>;
 
 inline auto copy_record_block(char* output, const char* input) -> std::array<std::uint64_t, 2>;
 
@@ -290,6 +293,10 @@ inline auto scan_plain_block(const char* input) -> std::array<std::uint64_t, 2> 
   return block_flags<false>(input);
 }
 
+inline auto scan_plain_utf8_block(const char* input) -> std::array<std::uint64_t, 2> {
+  return block_flags<true>(input);
+}
+
 inline auto copy_record_block(char* output, const char* input) -> std::array<std::uint64_t, 2> {
   const auto flags = block_flags<false>(input);
   std::memcpy(output, input, 16);
@@ -308,68 +315,117 @@ inline auto first_special_byte(std::array<std::uint64_t, 2> flags) -> std::size_
 }
 #endif
 
-inline auto find_plain_utf8_prefix_simd(const char* data, std::size_t size) noexcept -> std::size_t {
+template <bool AllowUtf8, bool ShortHint>
+inline auto plain_run(const char* data, std::size_t size) noexcept -> std::size_t {
+  constexpr auto scan = AllowUtf8 ? scan_plain_utf8_block : scan_plain_block;
   std::size_t i = 0;
+  if constexpr (ShortHint) {
+    if (size >= 16) {
+      const auto flags = scan(data);
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-  for (; size - i >= 64; i += 64) {
-    const auto f0 = scan_plain_utf8_block(data + i);
-    const auto f1 = scan_plain_utf8_block(data + i + 16);
-    const auto f2 = scan_plain_utf8_block(data + i + 32);
-    const auto f3 = scan_plain_utf8_block(data + i + 48);
-    if (has_special_byte(vorrq_u8(vorrq_u8(f0, f1), vorrq_u8(f2, f3)))) {
-      if (has_special_byte(f0)) return i + first_special_byte(f0);
-      if (has_special_byte(f1)) return i + 16 + first_special_byte(f1);
-      if (has_special_byte(f2)) return i + 32 + first_special_byte(f2);
-      return i + 48 + first_special_byte(f3);
+      const auto first = first_special_byte(flags);
+      if (first < 16) return first;
+#else
+      if (has_special_byte(flags)) return first_special_byte(flags);
+#endif
+      i = 16;
     }
   }
+#if (defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)) || defined(__SSE2__)
+  for (; size - i >= 64; i += 64) {
+    const auto a = scan(data + i);
+    const auto b = scan(data + i + 16);
+    const auto c = scan(data + i + 32);
+    const auto d = scan(data + i + 48);
+    if (!has_special_byte(a | b | c | d)) continue;
+    if (has_special_byte(a)) return i + first_special_byte(a);
+    if (has_special_byte(b)) return i + 16 + first_special_byte(b);
+    if (has_special_byte(c)) return i + 32 + first_special_byte(c);
+    return i + 48 + first_special_byte(d);
+  }
+#endif
   for (; size - i >= 16; i += 16) {
-    const auto flags = scan_plain_utf8_block(data + i);
+    const auto flags = scan(data + i);
     if (has_special_byte(flags)) return i + first_special_byte(flags);
   }
-#elif defined(__SSE2__)
-  for (; size - i >= 32; i += 32) {
-    const auto f0 = scan_plain_utf8_block(data + i);
-    const auto f1 = scan_plain_utf8_block(data + i + 16);
-    if ((f0 | f1) != 0) {
-      if (f0 != 0) return i + first_special_byte(f0);
-      return i + 16 + first_special_byte(f1);
-    }
-  }
-  for (; size - i >= 16; i += 16) {
-    const auto flags = scan_plain_utf8_block(data + i);
-    if (flags != 0) return i + first_special_byte(flags);
-  }
-#else
-  return copyable_prefix<true>({data, size});
-#endif
-  while (i < size && !needs_escape_or_validation<true>(static_cast<unsigned char>(data[i]))) ++i;
+  while (i < size && !needs_escape_or_validation<AllowUtf8>(static_cast<unsigned char>(data[i])))
+    ++i;
   return i;
+}
+
+inline auto find_plain_utf8_prefix_simd(const char* data, std::size_t size) noexcept -> std::size_t {
+  return plain_run<true, false>(data, size);
 }
 
 template <bool ShortHint>
 inline auto find_plain_prefix_simd(const char* data, std::size_t size) noexcept -> std::size_t {
-  std::size_t i = 0;
+  return plain_run<false, ShortHint>(data, size);
+}
+
+// Only the less common mixed and long cases enter this loop.
+template <bool CheckUtf8>
+[[gnu::noinline]] inline auto quoted_tail(const char* p, const char* end) noexcept -> const char* {
+  if constexpr (!CheckUtf8) return p + plain_run<true, false>(p, end - p);
+  for (;;) {
+    p += find_plain_prefix_simd<true>(p, end - p);
+    if (p == end || static_cast<unsigned char>(*p) < 0x80) return p;
+    while (p < end && static_cast<unsigned char>(*p) >= 0x80) {
+      const auto c = static_cast<unsigned char>(*p);
+      const auto left = static_cast<std::size_t>(end - p);
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-  if constexpr (ShortHint) {
-    if (size >= 16) {
-      const auto flags = scan_plain_block(data);
-      const auto nibbles = vshrn_n_u16(vreinterpretq_u16_u8(flags), 4);
-      const auto mask = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
-      if (mask) return static_cast<std::size_t>(std::countr_zero(mask) / 4);
-      i = 16;
+      if (left >= 128 && static_cast<unsigned char>(p[16]) >= 0x80 &&
+          !has_special_byte(scan_plain_utf8_block(p))) {
+        const auto run = ::hosq::detail::plain_utf8_prefix<false>({p, left}, nullptr);
+        if (run) {
+          p += run;
+          continue;
+        }
+      }
+#endif
+      if (c < 0xe0) {
+        if (!copy_utf8_sequence<2>(nullptr, p, left)) return nullptr;
+        p += 2;
+      } else if (c < 0xf0) {
+        if (!copy_utf8_sequence<3>(nullptr, p, left)) return nullptr;
+        p += 3;
+      } else {
+        if (!copy_utf8_sequence<4>(nullptr, p, left)) return nullptr;
+        p += 4;
+      }
+    }
+
+    if (p == end || *p == '"') return p;
+  }
+}
+
+// Keep the cursor on the first non-text byte. The format decides
+// whether it closes the string, starts an escape or reports an error.
+template <bool CheckUtf8>
+HOSQ_ALWAYS_INLINE auto quoted_stop(const char* p, const char* end) noexcept -> const char* {
+  if (end - p >= 16) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+    if (CheckUtf8 && static_cast<unsigned char>(*p) >= 0x80) {
+      // E1..EC followed by two continuation bytes is always a scalar.
+      // All other leads (including E0 and ED) require the full range checks.
+      constexpr uint8x16_t lo = {0xe1, 128,  128, 0xe1, 128,  128, 0xe1, 128,
+                                 128,  0xe1, 128, 128,  0xe1, 128, 128,  0xe1};
+      constexpr uint8x16_t range = {11, 63, 63, 11, 63, 63, 11, 63, 63, 11, 63, 63, 11, 63, 63, 11};
+      const auto bytes = vld1q_u8(::hosq::detail::byte_data(p));
+      const auto bad = vcgtq_u8(vsubq_u8(bytes, lo), range);
+      const auto stop = first_special_byte(bad);
+      if (stop < 16 && stop % 3 == 0 && p[stop] == '"') return p + stop;
+      return quoted_tail<CheckUtf8>(p, end);
+    }
+#endif
+    const auto flags = CheckUtf8 ? scan_plain_block(p) : scan_plain_utf8_block(p);
+    if (has_special_byte(flags)) {
+      p += first_special_byte(flags);
+      if (!CheckUtf8 || static_cast<unsigned char>(*p) < 0x80) return p;
+    } else {
+      p += 16;
     }
   }
-#endif
-  while (size - i >= 16) {
-    const auto flags = scan_plain_block(data + i);
-    if (has_special_byte(flags)) return i + first_special_byte(flags);
-    i += 16;
-  }
-  while (i < size && !needs_escape_or_validation<false>(static_cast<unsigned char>(data[i]))) {
-    ++i;
-  }
-  return i;
+  return quoted_tail<CheckUtf8>(p, end);
 }
 
 inline auto copy_record_prefix(char* output, std::string_view text) -> std::size_t {
@@ -873,6 +929,77 @@ inline auto decode_unicode_escape(const char* p, const char* end, char* dst) -> 
 }
 #endif
 
+inline constexpr auto simple_escapes = []() -> auto {
+  std::array<char, 128> codes{};
+  codes['"'] = '"';
+  codes['\\'] = '\\';
+  codes['/'] = '/';
+  codes['b'] = '\b';
+  codes['f'] = '\f';
+  codes['n'] = '\n';
+  codes['r'] = '\r';
+  codes['t'] = '\t';
+  return codes;
+}();
+
+// Compact validated two-byte escapes inside a writable document. Stop before
+// a Unicode escape so the caller can apply its format's code point rules.
+inline auto compact_short_escapes(char*& dst, std::size_t size) noexcept -> const char* {
+  const char* src = dst;
+  auto* const finish = dst + size;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+  // Compact one simple escape per block. All 16 input bytes are loaded
+  // before the overlapping store. After a shift the next iteration
+  // overwrites the last lane. Multiple or split escapes advance singly.
+  constexpr uint8x16_t lanes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  while (size >= 512 && finish - dst >= 16) {
+    const auto block = vld1q_u8(::hosq::detail::byte_data(src));
+    const auto slash = vceqq_u8(block, vdupq_n_u8('\\'));
+    if (!has_special_byte(slash)) {
+      vst1q_u8(::hosq::detail::byte_data(dst), block);
+      src += 16;
+      dst += 16;
+      continue;
+    }
+    const auto pairs = vshrn_n_u16(vreinterpretq_u16_u8(slash), 4);
+    const auto mask = vget_lane_u64(vreinterpret_u64_u8(pairs), 0) & 0x1111111111111111ULL;
+    const auto n = static_cast<std::size_t>(std::countr_zero(mask)) / 4;
+    const auto shifted = vextq_u8(block, block, 1);
+    const auto index = vdupq_n_u8(static_cast<std::uint8_t>(n));
+    const auto keep = vcltq_u8(lanes, index);
+    const auto next = vandq_u8(slash, vceqq_u8(shifted, vdupq_n_u8('u')));
+    if ((mask & (mask - 1)) || (mask >> 60) || has_special_byte(next)) {
+      const auto c = static_cast<unsigned char>(src[n + 1]);
+      if (c == 'u') break;
+      std::memmove(dst, src, n);
+      dst[n] = simple_escapes[c];
+      src += n + 2;
+      dst += n + 1;
+      continue;
+    }
+    // Letter escapes are in the ASCII range 96..127. Punctuation
+    // escapes already have the right value after shifting.
+    const auto escapes = vld1q_u8_x2(::hosq::detail::byte_data(simple_escapes.data() + 96));
+    auto text = vbslq_u8(keep, block, shifted);
+    const auto decoded = vqtbl2q_u8(escapes, vsubq_u8(shifted, vdupq_n_u8(96)));
+    text = vbslq_u8(vtstq_u8(decoded, slash), decoded, text);
+    vst1q_u8(::hosq::detail::byte_data(dst), text);
+    src += 16;
+    dst += 15;
+  }
+#endif
+  while (dst != finish) {
+    if (*src != '\\') {
+      *dst++ = *src++;
+    } else {
+      if (src[1] == 'u') return src;
+      *dst++ = simple_escapes[static_cast<unsigned char>(src[1])];
+      src += 2;
+    }
+  }
+  return nullptr;
+}
+
 template <bool Quoted, bool CheckUtf8, class Output>
 inline auto read_escaped_string(const char* start, const char* p, const char* end, Output& out)
     -> const char* {
@@ -880,21 +1007,21 @@ inline auto read_escaped_string(const char* start, const char* p, const char* en
   std::array<char, Quoted ? 2048 : 384> buffer{};
   char* const limit = buffer.data() + buffer.size() - 4;
   char* dst = buffer.data();
-  constexpr auto escapes = []() -> auto {
-    std::array<char, 128> codes{};
-    codes['"'] = '"';
-    codes['\\'] = '\\';
-    codes['/'] = '/';
-    codes['b'] = '\b';
-    codes['f'] = '\f';
-    codes['n'] = '\n';
-    codes['r'] = '\r';
-    codes['t'] = '\t';
-    return codes;
-  }();
+  constexpr auto& escapes = simple_escapes;
   auto flush = [&]() -> auto {
     out.append(buffer.data(), static_cast<std::size_t>(dst - buffer.data()));
     dst = buffer.data();
+  };
+  // When the first block spills, make room for the next block too.
+  // A final flush alone still allocates only the decoded length.
+  auto spill = [&]() -> void {
+    if constexpr (Quoted && requires {
+                    out.empty();
+                    out.reserve(buffer.size());
+                  }) {
+      if (out.empty()) out.reserve(2 * buffer.size());
+    }
+    flush();
   };
   const auto prefix = static_cast<std::size_t>(p - start);
   if (prefix < static_cast<std::size_t>(limit - buffer.data())) {
@@ -905,7 +1032,7 @@ inline auto read_escaped_string(const char* start, const char* p, const char* en
   }
   while (p != end) {
     if (dst >= limit) [[unlikely]]
-      flush();
+      spill();
     const auto c = static_cast<unsigned char>(*p);
     if (c < 0x80) {
       ++p;
@@ -953,7 +1080,7 @@ inline auto read_escaped_string(const char* start, const char* p, const char* en
 #if (defined(__aarch64__) && defined(__ARM_NEON)) || HOSQ_X86_AVX2_AVAILABLE
       if constexpr (Quoted) {
         if (n >= 129 && (static_cast<unsigned char>(p[16]) & 0x80)) {
-          if (limit - dst < 128 && dst != buffer.data()) flush();
+          if (limit - dst < 128 && dst != buffer.data()) spill();
           const auto capacity = static_cast<std::size_t>(limit - dst);
           if (const auto count = copy_multibyte_run(p, std::min(n - 1, capacity), dst)) {
             p += count;

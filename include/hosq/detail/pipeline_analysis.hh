@@ -1,9 +1,12 @@
 #pragma once
 
+#include <concepts>
+#include <cstdint>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
+#include "hosq/detail/compiler.hh"
 #include "hosq/detail/input_view.hh"
 #include "hosq/detail/type_traits.hh"
 #include "hosq/match_result.hh"
@@ -32,6 +35,39 @@ struct NoStorage {};
 /// Sentinel returned by callability probes when a step cannot be invoked with
 /// the given arguments.
 struct NotCallable {};
+
+// Analysis and execution must select the same overload, including the
+// cv/ref qualification of the action object. Input is either empty or a
+// single already-adapted value. The context is always shared as an lvalue.
+template <auto Fn, class Context, class... Input>
+struct StepCall {
+  static constexpr bool with_context =
+      requires { Fn(std::declval<Input>()..., std::declval<Context&>()); };
+
+  // Probe the expression without instantiating the function body. Analysis
+  // contexts model the signature and need not implement storage operations.
+  using result_type = typename decltype([]() -> auto {
+    if constexpr (with_context)
+      return std::type_identity<decltype(Fn(std::declval<Input>()..., std::declval<Context&>()))>{};
+    else if constexpr (requires { Fn(std::declval<Input>()...); })
+      return std::type_identity<decltype(Fn(std::declval<Input>()...))>{};
+    else
+      return std::type_identity<NotCallable>{};
+  }())::type;
+
+  HOSQ_ALWAYS_INLINE static constexpr auto invoke(Context& ctx, Input&&... input) -> result_type {
+    static_assert(!std::same_as<result_type, NotCallable>,
+                  "Pipeline step must accept its input with or without the context");
+    if constexpr (with_context)
+      return Fn(std::forward<Input>(input)..., ctx);
+    else
+      return Fn(std::forward<Input>(input)...);
+  }
+};
+
+template <auto Fn, class Context, class In>
+using step_call_t = std::conditional_t<std::same_as<In, void>, StepCall<Fn, Context>,
+                                       StepCall<Fn, Context, std::remove_reference_t<In>>>;
 
 /// Computes the active storage type after a pipeline step.
 /// Adopts `Head::storage_type<Input>` when `HasStorage` is true; otherwise
@@ -70,8 +106,7 @@ constexpr auto analyze_pipeline_impl() {
 
   using NextStorage = typename detail::NextStorage<Head, In, Storage, has_storage>::type;
 
-  if constexpr (Mode == PipelineVerificationMode::no_storage &&
-                requires { typename Head::template storage_type<In>; }) {
+  if constexpr (Mode == PipelineVerificationMode::no_storage && has_storage) {
     static_assert(sizeof(detail::UnexpectedStorageType<Head, In>) == 0,
                   "Pipeline step must not define storage_type<Input>");
   }
@@ -81,28 +116,11 @@ constexpr auto analyze_pipeline_impl() {
                   "Pipeline defines storage_type<Input> more than once");
   }
 
-  using raw_after_type = typename decltype([]() -> auto {
-    if constexpr (std::same_as<In, void>) {
-      if constexpr (requires(Context& ctx) { FnHead(ctx); })
-        return std::type_identity<std::invoke_result_t<decltype(FnHead), Context&>>{};
-      else if constexpr (requires { FnHead(); })
-        return std::type_identity<std::invoke_result_t<decltype(FnHead)>>{};
-      else
-        static_assert(detail::always_false<Head>, "Pipeline step must accept Fn(ctx) or Fn()");
-    } else {
-      if constexpr (requires(In in, Context& ctx) { FnHead(std::move(in), ctx); })
-        return std::type_identity<std::invoke_result_t<decltype(FnHead), In&&, Context&>>{};
-      else if constexpr (requires(In in) { FnHead(std::move(in)); })
-        return std::type_identity<std::invoke_result_t<decltype(FnHead), In&&>>{};
-      else
-        static_assert(detail::always_false<Head>,
-                      "Pipeline step must accept Fn(input, ctx) or Fn(input)");
-    }
-  }())::type;
-  using clean_after_type = std::remove_cvref_t<raw_after_type>;
-  constexpr bool step_uses_match = detail::MatchResultT<clean_after_type>;
-  constexpr bool uses_match = UsesMatch || step_uses_match;
-  using after_type = detail::pipeline_after_t<raw_after_type>;
+  using Result = typename step_call_t<FnHead, Context, In>::result_type;
+  static_assert(!std::same_as<Result, NotCallable>,
+                "Pipeline step must accept its input with or without the context");
+  constexpr bool uses_match = UsesMatch || MatchResultT<std::remove_cvref_t<Result>>;
+  using after_type = pipeline_after_t<Result>;
 
   if constexpr (sizeof...(FnTail) == 0) {
     using payload_type = detail::step_input_t<after_type, void, Context>;
@@ -140,28 +158,7 @@ consteval auto callable_with_context_impl() -> bool {
   using Head = std::remove_cvref_t<decltype(FnHead)>;
   using In = detail::step_input_t<Input, Head, Context>;
 
-  using probe = decltype([]() consteval -> auto {
-    if constexpr (std::same_as<In, void>) {
-      if constexpr (requires(Context& ctx) { FnHead(ctx); }) {
-        return std::type_identity<std::invoke_result_t<decltype(FnHead), Context&>>{};
-      } else if constexpr (requires { FnHead(); }) {
-        return std::type_identity<std::invoke_result_t<decltype(FnHead)>>{};
-      } else {
-        return std::type_identity<detail::NotCallable>{};
-      }
-    } else {
-      if constexpr (requires(In input, Context& ctx) { FnHead(std::move(input), ctx); }) {
-        return std::type_identity<std::invoke_result_t<decltype(FnHead), In&&, Context&>>{};
-      } else if constexpr (requires(In input) { FnHead(std::move(input)); }) {
-        return std::type_identity<std::invoke_result_t<decltype(FnHead), In&&>>{};
-      } else {
-        return std::type_identity<detail::NotCallable>{};
-      }
-    }
-  }());
-
-  using raw_return_type = typename probe::type;
-
+  using raw_return_type = typename step_call_t<FnHead, Context, In>::result_type;
   if constexpr (std::same_as<raw_return_type, detail::NotCallable>) {
     return false;
   } else if constexpr (sizeof...(FnTail) == 0) {

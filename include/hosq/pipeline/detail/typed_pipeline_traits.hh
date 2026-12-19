@@ -1,6 +1,7 @@
 #pragma once
 
 #include <concepts>
+#include <cstddef>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -18,7 +19,12 @@ struct DocumentText;
 
 namespace hosq::decode::detail {
 
+struct BooleanImpl;
 struct StringSourceImpl;
+struct StringViewImpl;
+
+template <::hosq::detail::Number T>
+struct NumberImpl;
 
 template <class>
 struct ScalarCodecImpl;
@@ -63,6 +69,15 @@ struct ReaderUtf8Impl;
 
 namespace hosq::detail {
 
+// Direct field decoders write a value in place. An optional store needs
+// the ordinary pipeline's presence handling.
+template <class Step>
+concept NonOptionalStore =
+    std::same_as<Step, store::detail::AssignImpl> || std::same_as<Step, store::detail::OnceImpl>;
+
+template <class Step>
+concept TypedStore = NonOptionalStore<Step> || std::same_as<Step, store::detail::OptionalOnceImpl>;
+
 template <class Step>
 struct TypedNumberStep : std::false_type {};
 
@@ -94,18 +109,12 @@ template <class Pipe>
 struct TypedNumArrayPipelineInfo : std::false_type {};
 
 template <auto Arr, auto Store>
-  requires(std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::AssignImpl> ||
-           std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>)
+  requires NonOptionalStore<std::remove_cv_t<decltype(Store)>>
 struct TypedNumArrayPipelineInfo<Pipeline<Arr, Store>>
     : TypedNumberArrayStep<std::remove_cvref_t<decltype(Arr)>> {
   static constexpr bool is_once =
       std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>;
 };
-
-template <class Step>
-concept TypedStore =
-    std::same_as<Step, store::detail::AssignImpl> || std::same_as<Step, store::detail::OnceImpl> ||
-    std::same_as<Step, store::detail::OptionalOnceImpl>;
 
 // Recognize only the complete built-in pipelines. A custom transform must
 // always run, even when its result type is also a view.
@@ -118,8 +127,7 @@ inline constexpr bool document_text<Pipeline<Scan, Source, Text, Utf8, Store>> =
     std::same_as<std::remove_cv_t<decltype(Source)>, decode::detail::StringSourceImpl> &&
     std::same_as<std::remove_cv_t<decltype(Text)>, types::detail::DocumentText> &&
     std::same_as<std::remove_cv_t<decltype(Utf8)>, validate::detail::ReaderUtf8Impl> &&
-    (std::same_as<std::remove_cv_t<decltype(Store)>, store::detail::OnceImpl> ||
-     std::same_as<std::remove_cv_t<decltype(Store)>, store::detail::AssignImpl>);
+    NonOptionalStore<std::remove_cv_t<decltype(Store)>>;
 
 template <class Step>
 struct SpanElement : std::false_type {};
@@ -135,9 +143,8 @@ struct DocumentArray : std::false_type {
 };
 
 template <auto Array, auto Store>
-  requires(std::same_as<std::remove_cv_t<decltype(Store)>, store::detail::OnceImpl> ||
-           std::same_as<std::remove_cv_t<decltype(Store)>, store::detail::AssignImpl>) &&
-          is_specialization_v<std::remove_cv_t<decltype(Array)>, decode::detail::SpanImpl>
+  requires NonOptionalStore<std::remove_cv_t<decltype(Store)>> &&
+           is_specialization_v<std::remove_cv_t<decltype(Array)>, decode::detail::SpanImpl>
 struct DocumentArray<Pipeline<Array, Store>> : SpanElement<std::remove_cv_t<decltype(Array)>> {};
 
 template <class Pipe, bool AllowWithoutYaml = false, bool AllowOptional = false>
@@ -153,10 +160,8 @@ template <auto Scan, auto Src, auto Make, auto JsonUnesc, auto TomlUnesc, auto U
            std::same_as<std::remove_cvref_t<decltype(TomlUnesc)>,
                         decode::detail::UnescapeStringImpl<Format::toml>> &&
            std::same_as<std::remove_cvref_t<decltype(Utf8)>, validate::detail::ReaderUtf8Impl> &&
-           (std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl> ||
-            std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::AssignImpl> ||
-            (AllowOptional &&
-             std::same_as<std::remove_cv_t<decltype(Store)>, store::detail::OptionalOnceImpl>)))
+           (NonOptionalStore<std::remove_cv_t<decltype(Store)>> ||
+            (AllowOptional && TypedStore<std::remove_cv_t<decltype(Store)>>)))
 struct IsOwnedTypedStringPipeline<Pipeline<Scan, Src, Make, JsonUnesc, TomlUnesc, Utf8, Store>, true,
                                   AllowOptional> : std::true_type {
   static constexpr bool is_once =
@@ -172,17 +177,52 @@ struct IsOwnedTypedStringPipeline<Pipeline<Scan, Src, Make, Json, Toml, Yaml, Ut
     : IsOwnedTypedStringPipeline<Pipeline<Scan, Src, Make, Json, Toml, Utf8, Store>, true,
                                  AllowOptional> {};
 
+// Binary readers can consume these complete built-in scalar pipelines directly.
+// Match both the decoder and its store. A custom step, an optional store, or a
+// different pairing still needs the ordinary pipeline.
+template <class Pipe, class Decoder, class Store>
+inline constexpr bool scalar_pipeline = false;
+
+template <auto Scan, auto Decode, auto Save, class Decoder, class Store>
+inline constexpr bool scalar_pipeline<Pipeline<Scan, Decode, Save>, Decoder, Store> =
+    std::same_as<std::remove_cv_t<decltype(Scan)>, scan::detail::ScanScalar> &&
+    std::same_as<std::remove_cv_t<decltype(Decode)>, Decoder> &&
+    std::same_as<std::remove_cv_t<decltype(Save)>, Store>;
+
+template <class Pipe, class T>
+concept BinaryIntegerPipeline =
+    std::integral<T> && !std::same_as<T, bool> &&
+    (scalar_pipeline<Pipe, decode::detail::NumberImpl<T>, store::detail::AssignImpl> ||
+     scalar_pipeline<Pipe, decode::detail::TypedNumberImpl<T, false>, store::detail::OnceImpl>);
+
+template <class Pipe, class T>
+concept BinaryDoublePipeline =
+    (std::same_as<T, double> &&
+     scalar_pipeline<Pipe, decode::detail::NumberImpl<double>, store::detail::AssignImpl>) ||
+    scalar_pipeline<Pipe, decode::detail::TypedNumberImpl<double, true>, store::detail::OnceImpl>;
+
+template <class Pipe>
+concept BinaryBooleanPipeline =
+    scalar_pipeline<Pipe, decode::detail::BooleanImpl, store::detail::AssignImpl> ||
+    scalar_pipeline<Pipe, decode::detail::ScalarCodecImpl<bool>, store::detail::OnceImpl>;
+
+template <class Pipe>
+concept BinaryStringViewPipeline =
+    scalar_pipeline<Pipe, decode::detail::StringViewImpl, store::detail::AssignImpl>;
+
+template <class Pipe>
+concept BinaryNullPipeline =
+    scalar_pipeline<Pipe, decode::detail::ScalarCodecImpl<std::nullptr_t>, store::detail::OnceImpl>;
+
 // The scalar codec and the composed string pipeline have the same checked
 // native read for binary formats. Text readers retain their own escape rules.
 template <class Pipe>
 struct BinaryOwnedStringPipeline : IsOwnedTypedStringPipeline<Pipe> {};
 
-template <auto Scan, auto Codec, auto Store>
-  requires(std::same_as<std::remove_cvref_t<decltype(Scan)>, scan::detail::ScanScalar> &&
-           std::same_as<std::remove_cvref_t<decltype(Codec)>,
-                        decode::detail::ScalarCodecImpl<std::string>> &&
-           std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>)
-struct BinaryOwnedStringPipeline<Pipeline<Scan, Codec, Store>> : std::true_type {
+template <class Pipe>
+  requires scalar_pipeline<Pipe, decode::detail::ScalarCodecImpl<std::string>,
+                           store::detail::OnceImpl>
+struct BinaryOwnedStringPipeline<Pipe> : std::true_type {
   static constexpr bool is_once = true;
 };
 
@@ -258,7 +298,6 @@ inline constexpr bool standard_decoder<Pipeline<Scan, Decode, Store>> =
 
 template <auto Scan, auto Src, auto Make, auto Json, auto Toml, auto Yaml, auto Utf8, auto Store>
 inline constexpr bool standard_decoder<Pipeline<Scan, Src, Make, Json, Toml, Yaml, Utf8, Store>> =
-    TypedStore<std::remove_cv_t<decltype(Store)>> &&
     IsOwnedTypedStringPipeline<Pipeline<Scan, Src, Make, Json, Toml, Yaml, Utf8, Store>, false,
                                true>::value;
 

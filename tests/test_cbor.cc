@@ -14,6 +14,7 @@
 #include "hosq/detail/byte_data.hh"
 #include "hosq/format/cbor/reader.hh"
 #include "hosq/format/cbor/writer.hh"
+#include "hosq/format/msgpack/reader.hh"
 #include "hosq/format/msgpack/writer.hh"
 #include "hosq/hosq.hh"
 #include "support/cursor_values.hh"
@@ -440,6 +441,19 @@ TEST(CborReader, ReadsDefiniteTypedFloatArraysIntoShuffledFields) {
   const auto truncated_error =
       hosq::detail::parse_value<cbor::Reader<>>(truncated, raw.substr(0, 24));
   EXPECT_TRUE(truncated_error);
+
+  // Placing a wide encoding of "b" last leaves nine bytes per float available.
+  // The single bounds check must still validate every marker and stop before "b".
+  auto padded = '\xa2' + std::string(raw.substr(5)) + "ab\x1b" + std::string(7, '\0') + '\x19';
+  Doc ordered;
+  ASSERT_FALSE(hosq::detail::parse_value<cbor::Reader<>>(ordered, padded));
+  EXPECT_EQ(*ordered.values, *doc.values);
+  EXPECT_EQ(*ordered.other, 25);
+  padded[7] = '\xf5';  // Replace the binary32 marker with true.
+  Doc invalid;
+  const auto wrong_type = hosq::detail::parse_value<cbor::Reader<>>(invalid, padded);
+  EXPECT_EQ(wrong_type.code, ErrorCode::type_mismatch);
+  EXPECT_EQ(wrong_type.offset, 7u);
 }
 
 TEST(CborReader, ProjectionSkipsUnknownNestedAndValidatesErrors) {
@@ -473,6 +487,46 @@ TEST(CborReader, ProjectionSkipsUnknownNestedAndValidatesErrors) {
   // Truncated and trailing data are rejected.
   EXPECT_TRUE(hosq::detail::parse_value<cbor::Reader<>>(proj, raw.substr(0, 3)));
   EXPECT_TRUE(hosq::detail::parse_value<cbor::Reader<>>(proj, raw + std::string(1, '\0')));
+}
+
+struct ObserveCountedMember {
+  static inline std::vector<int> visits;
+
+  auto operator()(int input) const -> int {
+    visits.push_back(input);
+    return input;
+  }
+};
+
+TEST(CountedBinaryReader, ProjectionResumesWithoutReplayingCustomScalarSteps) {
+  using Observed =
+      Elem<scan::scalar | decode::integer<int> | step<ObserveCountedMember> | store::assign,
+           encode::value>;
+
+  struct Row {
+    Field<"a", types::Int32> a;
+    Entry<Key<"b">, Observed> b;
+    Entry<Key<"c">, Observed> c;
+  };
+  auto check = []<class Reader>(char map_marker, char key_marker) -> void {
+    // The declaration-order prefix ends at "a". After "c" has invoked
+    // its custom step, the final member can still require the token reader.
+    const std::string prefix{map_marker, key_marker, 'a', 1, key_marker, 'c', 3};
+    auto parse = [&](char key) -> Error {
+      ObserveCountedMember::visits.clear();
+      Row row;
+      return hosq::detail::parse_value<Reader>(row, prefix + key_marker + key + '\x02');
+    };
+    ASSERT_FALSE(parse('b'));
+    EXPECT_EQ(ObserveCountedMember::visits, (std::vector<int>{3, 2}));
+    const auto unknown = parse('x');
+    EXPECT_EQ(unknown.code, ErrorCode::unknown_member);
+    EXPECT_EQ(unknown.offset, prefix.size() + 1);
+    EXPECT_EQ(ObserveCountedMember::visits, (std::vector<int>{3}));
+  };
+
+  check.template operator()<cbor::Reader<>>('\xa3', '\x61');
+  check.template operator()<msgpack::Reader<>>('\x83', '\xa1');
 }
 
 template <class Native, class Bounded>
@@ -558,6 +612,74 @@ TEST(CborTypedArray, SchemaChoosesWireRepresentationPerField) {
     ASSERT_FALSE(hosq::dump<PackedWriter>(tree, wire));
     EXPECT_EQ(wire, ordinary);
   }
+}
+
+TEST(CborTypedArray, NestedArraysTagOnlyPackedLeaves) {
+  struct Rows {
+    hosq::Field<"x", t::Array<hosq::cbor::TypedArray<t::Uint8>>> x;
+    hosq::Field<"y", t::Array<t::Array<t::Uint8>>> y;
+  };
+
+  hosq::Document<Rows> doc;
+  doc.assign("\xa2\x61x\x82\x82\x01\x02\x80\x61y\x81\x81\x03");
+  ASSERT_FALSE(hosq::parse<PackedReader>(doc));
+  std::string wire;
+  ASSERT_FALSE(hosq::dump<PackedWriter>(doc, wire));
+  EXPECT_EQ(wire, "\xa2\x61x\x82\xd8\x40\x42\x01\x02\xd8\x40\x40\x61y\x81\x81\x03");
+  wire.clear();
+  using Shallow = hosq::cbor::Writer<hosq::cbor::WriterOptions{.max_depth = 2}>;
+  EXPECT_EQ(hosq::dump<Shallow>(doc, wire).code, ErrorCode::depth_limit_exceeded);
+}
+
+TEST(CborTypedArray, ShortPayloadsMatchBoundedWriter) {
+  struct Rows {
+    hosq::Field<"x", t::Array<hosq::cbor::TypedArray<t::Uint8>>> x;
+  };
+
+  for (unsigned n = 15; n <= 33; ++n) {
+    std::string input = "\xa1\x61x\x81";
+    input += n < 24 ? static_cast<char>(0x80 + n) : static_cast<char>(0x98);
+    if (n >= 24) input += static_cast<char>(n);
+    for (unsigned i = 0; i < n; ++i) input += static_cast<char>(i % 24);
+    hosq::Document<Rows> doc;
+    doc.assign(input);
+    ASSERT_FALSE(hosq::parse<PackedReader>(doc));
+    std::string wire, reference;
+    using Bounded = hosq::cbor::Writer<64, 128>;
+    ASSERT_FALSE(hosq::dump<PackedWriter>(doc, wire));
+    ASSERT_FALSE(hosq::dump<Bounded>(doc, reference));
+    EXPECT_EQ(wire, reference) << n;
+  }
+}
+
+TEST(CborReader, ValidatesShortMultibyteDomStrings) {
+  hosq::Document<> doc;
+  doc.assign("\xa1\x61x\x66\xe0\xa0\x80\xed\x9f\xbf");
+  ASSERT_FALSE(hosq::parse<PackedReader>(doc));
+  for (const auto* text : {"\xe0\x9f\x80", "\xed\xa0\x80", "\xe1\x80\x7f"}) {
+    doc.assign(std::string("\xa1\x61x\x66\xe1\x80\x80") + text);
+    EXPECT_EQ(hosq::parse<PackedReader>(doc).code, ErrorCode::invalid_utf8);
+  }
+}
+
+TEST(CborReader, NestedFloatArrayChecksTruncationAndDepth) {
+  struct Grid {
+    hosq::Field<"x", t::Array<t::Array<t::Float64>>> x;
+  };
+
+  const std::string input = "\xa1\x61x\x82\x80\x81\xfb\x3f\xf0" + std::string(6, '\0');
+  hosq::Document<Grid> doc;
+  doc.assign(input);
+  ASSERT_FALSE(hosq::parse<PackedReader>(doc));
+  ASSERT_EQ(doc->x.size(), 2u);
+  EXPECT_TRUE(doc->x[0].empty());
+  ASSERT_EQ(doc->x[1].size(), 1u);
+  EXPECT_EQ(doc->x[1][0], 1.0);
+  doc.assign(std::string_view(input).substr(0, input.size() - 1));
+  EXPECT_EQ(hosq::parse<PackedReader>(doc).code, ErrorCode::unexpected_eof);
+  doc.assign(input);
+  using Shallow = hosq::cbor::Reader<2>;
+  EXPECT_EQ(hosq::parse<Shallow>(doc).code, ErrorCode::depth_limit_exceeded);
 }
 
 TEST(CborTypedArray, PackedElementsAreNumbersEvenWhenTheyResembleContainers) {

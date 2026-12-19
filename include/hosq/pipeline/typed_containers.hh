@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <iterator>
@@ -15,12 +16,14 @@
 
 #include "hosq/detail/compiler.hh"
 #include "hosq/detail/document_storage.hh"
+#include "hosq/detail/encode_fwd.hh"
 #include "hosq/detail/input_view.hh"
 #include "hosq/detail/native_encode.hh"
 #include "hosq/detail/type_traits.hh"
 #include "hosq/error.hh"
 #include "hosq/mapping_value.hh"
 #include "hosq/pipeline/decode.hh"
+#include "hosq/pipeline/detail/typed_pipeline_traits.hh"
 #include "hosq/pipeline/detail/typed_value.hh"
 #include "hosq/pipeline/encode.hh"
 #include "hosq/pipeline/scan.hh"
@@ -150,12 +153,13 @@ struct SpanImpl {
     using Reader = typename Context::reader_type;
     auto& state = ctx.reader_state();
     auto& reader = ctx.reader();
-    // Reserving a large record block in the monotonic arena can inflate
-    // later allocations for its children. Keep large rows in a separate vector.
+    // Readers bound the count before reserving a contiguous span. Large
+    // reservations do not affect the growth rate of subsequent child arrays.
     if constexpr (::hosq::detail::use_fast_paths && std::is_trivially_destructible_v<Item> &&
                   std::is_default_constructible_v<Item> &&
                   (::hosq::detail::standard_decoder<typename E::decoder_type> ||
-                   (sizeof(Item) <= 64 && std::is_trivially_copyable_v<Item> &&
+                   ::hosq::detail::document_text<typename E::decoder_type> ||
+                   (std::is_trivially_copyable_v<Item> &&
                     requires {
                       requires ::hosq::detail::ObjectSchemaT<Item>;
                       requires std::same_as<
@@ -169,8 +173,21 @@ struct SpanImpl {
       if (!::hosq::detail::reader_error(reader, state) &&
           reader.current_token(state).type == TokenType::ArrayBegin) {
         const auto n = ext::DecodeArraySizeHint<Reader, Item>{}(state);
-        if (n && n <= (std::size_t{1024} * 1024) / sizeof(Item)) {
+        if (n && n <= (std::size_t{4} * 1024 * 1024) / sizeof(Item)) {
           auto* slots = storage->template slots<Item>(n);
+          // Only built-in number and text pipelines can bypass element traversal.
+          // A reader must consume the entire array or leave its cursor intact.
+          using Input = ext::EntryInput<Reader>;
+          if constexpr ((::hosq::detail::TypedNumScalarPipeInfo<typename E::decoder_type>::value ||
+                         ::hosq::detail::document_text<typename E::decoder_type>) &&
+                        requires {
+                          {
+                            Input::try_read_array(state, std::span(slots, n))
+                          } -> std::same_as<bool>;
+                        }) {
+            std::uninitialized_default_construct_n(slots, n);
+            if (Input::try_read_array(state, std::span(slots, n))) return {slots, n};
+          }
           std::size_t used = 0;
           std::vector<Item> overflow;
           while (hosq::next_token<Expect::next_element_or_end>(reader, state)) {
@@ -225,6 +242,27 @@ struct TypedMappingImpl {
               K, V>(reader, state, result))
         return result;
     }
+    // Decode into a temporary until the store step commits it. A bound
+    // empty destination can lend its vector without exposing partial pairs.
+    if constexpr (::hosq::detail::use_fast_paths &&
+                  ::hosq::detail::document_text<typename K::decoder_type> &&
+                  ::hosq::detail::document_text<typename V::decoder_type>) {
+      if constexpr (requires {
+                      { ctx.value() } -> std::same_as<result_type&>;
+                    })
+        ::hosq::detail::MappingAccess::take_capacity(ctx.value(), result);
+      using Input = ext::EntryInput<typename Context::reader_type>;
+      if constexpr (requires { Input::mapping_size_hint(state); }) {
+        const auto n = Input::mapping_size_hint(state);
+        if (n) result.reserve(std::min<std::size_t>(n, 4096));
+      }
+      // The reader can validate the two built-in text pipelines together.
+      // On a miss, replay from ObjectBegin for the usual error and offset.
+      if constexpr (requires { Input::try_read_text_mapping(state, result); }) {
+        if (Input::try_read_text_mapping(state, result)) return result;
+        result.clear();
+      }
+    }
     while (hosq::next_token<Expect::next_member_or_end>(reader, state)) {
       if (reader.current_token(state).type == TokenType::ObjectEnd) break;
       auto key = hosq::detail::decode_container_element<K>(reader, state);
@@ -275,6 +313,9 @@ struct TypedArrayImpl {
   auto operator()(const auto& value, Context& ctx) const -> void {
     auto& writer = ctx.writer();
     if (!hosq::detail::encode_token(writer, TokenType::ArrayBegin)) return;
+    using Traits = writer_traits_t<std::remove_cvref_t<decltype(writer)>>;
+    if constexpr (requires { Traits::reserve_elements(writer, value); })
+      Traits::reserve_elements(writer, value);
     for (std::size_t i = 0; i < value.size(); ++i)
       if (!hosq::encode_at(
               writer, [&]() -> auto { return PathSegment::element(i); },
@@ -293,34 +334,19 @@ struct TypedMappingImpl {
   auto operator()(const value_type& value, Context& ctx) const -> void {
     auto& writer = ctx.writer();
     using W = std::remove_cvref_t<decltype(writer)>;
-    using KeyPipeline = ::hosq::ext::EncodePipeline<W, typename K::encoder_type>;
+    using Text = typename K::storage_type;
     if constexpr (::hosq::detail::use_fast_paths &&
-                  ((std::same_as<typename K::storage_type, std::string> &&
-                    std::same_as<typename V::storage_type, std::string>) ||
-                   (std::same_as<typename K::storage_type, std::string_view> &&
-                    std::same_as<typename V::storage_type, std::string_view> &&
-                    ::hosq::detail::IdentityInput<std::string_view> &&
-                    requires {
-                      requires std::same_as<typename KeyPipeline::default_pipeline, KeyPipeline>;
-                      requires std::same_as<typename ::hosq::ext::EncodeValue<W>::native_adapter,
-                                            ::hosq::ext::EncodeValue<W>>;
-                      requires std::same_as<typename ::hosq::ext::EncodeValue<W>::native_encoder,
-                                            ::hosq::ext::EncodeValue<W>>;
-                    })) &&
-                  std::same_as<typename K::encoder_type,
-                               std::remove_cvref_t<decltype(encode::value)>> &&
-                  std::same_as<typename V::encoder_type,
-                               std::remove_cvref_t<decltype(encode::value)>> &&
-                  requires {
-                    ::hosq::writer_traits_t<
-                        std::remove_cvref_t<decltype(writer)>>::try_write_string_mapping(writer,
-                                                                                         value);
-                  }) {
-      if (::hosq::writer_traits_t<std::remove_cvref_t<decltype(writer)>>::try_write_string_mapping(
-              writer, value))
-        return;
+                  (std::same_as<Text, std::string> || std::same_as<Text, std::string_view>) &&
+                  std::same_as<Text, typename V::storage_type> &&
+                  ::hosq::detail::NativeValueEncoder<W> &&
+                  ::hosq::detail::DefaultValueElement<W, K> &&
+                  ::hosq::detail::DefaultValueElement<W, V> &&
+                  requires { writer_traits_t<W>::try_write_string_mapping(writer, value); }) {
+      if (writer_traits_t<W>::try_write_string_mapping(writer, value)) return;
     }
     if (!hosq::detail::encode_token(writer, TokenType::ObjectBegin)) return;
+    if constexpr (requires { writer_traits_t<W>::reserve_elements(writer, value); })
+      writer_traits_t<W>::reserve_elements(writer, value);
     std::size_t ordinal = 0;
     if (!write_members(value, writer, ordinal)) return;
     (void)hosq::detail::encode_token(writer, TokenType::ObjectEnd);

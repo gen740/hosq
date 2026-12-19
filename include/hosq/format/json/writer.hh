@@ -22,6 +22,7 @@
 #include "hosq/detail/conversion/decimal/real.hh"
 #include "hosq/detail/conversion/quoted_string.hh"
 #include "hosq/detail/direct_object.hh"
+#include "hosq/detail/direct_output.hh"
 #include "hosq/detail/native_encode.hh"
 #include "hosq/detail/record_reserve.hh"
 #include "hosq/detail/type_traits.hh"
@@ -29,6 +30,7 @@
 #include "hosq/dom.hh"
 #include "hosq/error.hh"
 #include "hosq/format/detail/option.hh"
+#include "hosq/format/detail/quoted_output.hh"
 #include "hosq/format/json/detail/compact_encode.hh"
 #include "hosq/format/json/detail/dom_array_jit.hh"
 #include "hosq/reader_base.hh"
@@ -259,6 +261,12 @@ struct WriterErrorAccess<json::Writer<Config>> {
 
 template <auto Config>
 struct WriterTraits<json::Writer<Config>> {
+  template <class T>
+  static constexpr auto document_size_hint(std::size_t n, const T&) noexcept -> std::size_t {
+    if constexpr (json::Writer<Config>::options.pretty) return 0;
+    return n + n / 64 + 256;
+  }
+
   using compact_writer = json::Writer<Config>;
 
   template <class Row>
@@ -1127,242 +1135,14 @@ constexpr auto accepts_key(std::string_view key) -> bool {
   return ::hosq::detail::string_codec::copyable_prefix<false>(key) == key.size();
 }
 
-using DirectObject = ::hosq::detail::DirectObject<accepts_key, /*AllowNull=*/true>;
-
-// Keep the typed and DOM emitters' independent string encoders, but use
-// the same storage and offset rules when a string grows.
-HOSQ_ALWAYS_INLINE void resize_output(std::string& out, std::size_t size) {
-#if defined(__cpp_lib_string_resize_and_overwrite) && \
-    __cpp_lib_string_resize_and_overwrite >= 202110L
-  out.resize_and_overwrite(size, [](char*, std::size_t n) noexcept -> std::size_t { return n; });
-#else
-  out.resize(size);
-#endif
-}
-
-template <class Buffer>
-HOSQ_ALWAYS_INLINE void grow_output(Buffer& buf, std::size_t need) {
-  const auto used = static_cast<std::size_t>(buf.cur - buf.out->data());
-  std::size_t next = buf.out->size() * 2;
-  if (next < used + need) next = used + need + 256;
-  resize_output(*buf.out, next);
-  buf.cur = buf.out->data() + used;
-  buf.end = buf.out->data() + buf.out->size();
-}
-
-template <bool CheckUtf8>
-struct FastBuf {
-  std::string* out;
-  char* cur;
-  char* end;
-
-  [[gnu::noinline]] void grow(std::size_t need) { fast_doc_detail::grow_output(*this, need); }
-
-  HOSQ_ALWAYS_INLINE void ensure(std::size_t n) {
-    if (std::cmp_less(end - cur, n)) [[unlikely]]
-      grow(n);
-  }
-
-  [[gnu::noinline]] auto write_escaped_string(std::string_view s, std::size_t plain) -> bool {
-    const auto tail = s.substr(plain);
-    if (CheckUtf8 && !::hosq::detail::string_codec::valid_string_tail(tail)) return false;
-    ensure(s.size() * 6 + 16);
-    *cur++ = '"';
-    if (plain != 0) {
-      std::memcpy(cur, s.data(), plain);
-      cur += plain;
-    }
-    const char* p = tail.data();
-    const char* const p_end = p + tail.size();
-    while (p < p_end) {
-      const auto run = ::hosq::detail::string_codec::find_plain_utf8_prefix_simd(
-          p, static_cast<std::size_t>(p_end - p));
-      if (run != 0) {
-        std::memcpy(cur, p, run);
-        cur += run;
-        p += run;
-      }
-      if (p == p_end) break;
-      cur += ::hosq::detail::string_codec::write_escape(cur, static_cast<unsigned char>(*p++));
-    }
-    *cur++ = '"';
-    return true;
-  }
-
-  [[gnu::noinline]] auto write_trusted_string(std::string_view s) -> bool {
-    using namespace ::hosq::detail::string_codec;
-    const auto room = static_cast<std::size_t>(end - cur) - 2;
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-    const bool narrow = s.size() < 512;
-    auto* next =
-        narrow ? copy_trusted_blocks<false>(cur + 1, s, room) : copy_trusted_tail(cur + 1, s, room);
-#else
-    auto* next = copy_trusted_tail(cur + 1, s, room);
-#endif
-    if (next) {
-      *cur = '"';
-      *next = '"';
-      cur = next + 1;
-      return true;
-    }
-    return write_escaped_string(s, 0);
-  }
-
-  HOSQ_ALWAYS_INLINE auto write_string(std::string_view s) -> bool {
-    static constexpr auto kPlainAscii = []() -> std::array<std::uint8_t, 256> {
-      std::array<std::uint8_t, 256> t{};
-      for (int i = 0; i < 0x20; ++i) t[static_cast<std::size_t>(i)] = 1;
-      t['"'] = 1;
-      t['\\'] = 1;
-      for (int i = 0x7f; i < (CheckUtf8 ? 256 : 128); ++i) t[static_cast<std::size_t>(i)] = 1;
-      return t;
-    }();
-    const char* const src = s.data();
-    const std::size_t len = s.size();
-    ensure(len + 68);
-    if (len >= 16) {
-      if constexpr (!CheckUtf8) {
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-        // Two in-bounds loads cover 16..32 bytes, including any overlap.
-        if (len <= 32) {
-          using namespace ::hosq::detail::string_codec;
-          const auto first = scan_plain_utf8_block(src);
-          const auto last = scan_plain_utf8_block(src + len - 16);
-          if (!has_special_byte(vorrq_u8(first, last))) {
-            *cur = '"';
-            std::memcpy(cur + 1, src, 16);
-            std::memcpy(cur + 1 + len - 16, src + len - 16, 16);
-            cur[len + 1] = '"';
-            cur += len + 2;
-            return true;
-          }
-        }
-#endif
-        return write_trusted_string(s);
-      }
-      const auto plain = ::hosq::detail::string_codec::find_plain_prefix_simd(src, len);
-      if (plain == len) [[likely]] {
-        *cur++ = '"';
-        std::memcpy(cur, src, len);
-        cur += len;
-        *cur++ = '"';
-        return true;
-      }
-      const auto tail = std::string_view(src + plain, len - plain);
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-      if (tail.size() >= 16) {
-        *cur++ = '"';
-        if (plain != 0) {
-          std::memcpy(cur, src, plain);
-          cur += plain;
-        }
-        if (::hosq::detail::valid_utf8_blocks<true, true>(tail, cur)) [[likely]] {
-          cur += tail.size();
-          *cur++ = '"';
-          return true;
-        }
-        cur -= (plain + 1);
-        return write_escaped_string(s, plain);
-      }
-#elif HOSQ_X86_AVX2_AVAILABLE
-      if (tail.size() >= 64 && ::hosq::detail::cpu_supports_avx2()) {
-        if (::hosq::detail::valid_utf8_plain_x86(tail)) [[likely]] {
-          *cur++ = '"';
-          std::memcpy(cur, src, len);
-          cur += len;
-          *cur++ = '"';
-          return true;
-        }
-        return write_escaped_string(s, plain);
-      }
-#endif
-      return write_escaped_string(s, plain);
-    }
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-    if constexpr (!CheckUtf8) {
-      if (len >= 8) {
-        using namespace ::hosq::detail::string_codec;
-        // Pack both ends of an 8..15 byte string into a single vector.
-        std::array<char, 16> block{};
-        std::memcpy(block.data(), src, 8);
-        std::memcpy(block.data() + 8, src + len - 8, 8);
-        if (!has_special_byte(scan_plain_utf8_block(block.data()))) {
-          *cur = '"';
-          std::memcpy(cur + 1, block.data(), 8);
-          std::memcpy(cur + 1 + len - 8, block.data() + 8, 8);
-          cur[len + 1] = '"';
-          cur += len + 2;
-          return true;
-        }
-      }
-    }
-#endif
-    char* const saved = cur;
-    *cur++ = '"';
-    for (std::size_t j = 0; j < len; ++j) {
-      const auto c = static_cast<unsigned char>(src[j]);
-      if (kPlainAscii[c] != 0) [[unlikely]] {
-        if (!CheckUtf8 || c < 0x80) {
-          cur = saved;
-          return write_escaped_string(s, j);
-        }
-        // Validate non-ASCII UTF-8 tail in-place (common for short Japanese
-        // strings).
-        while (j < len) {
-          const auto u = static_cast<unsigned char>(src[j]);
-          if (u < 0x80) {
-            if (kPlainAscii[u] != 0) [[unlikely]] {
-              cur = saved;
-              return write_escaped_string(s, j);
-            }
-            *cur++ = static_cast<char>(u);
-            ++j;
-          } else if (u >= 0xe1 && u <= 0xef && u != 0xed) {
-            if (j + 2 >= len) [[unlikely]] {
-              cur = saved;
-              return false;
-            }
-            const auto b1 = static_cast<unsigned char>(src[j + 1]);
-            const auto b2 = static_cast<unsigned char>(src[j + 2]);
-            if (((b1 & 0xc0u) | ((b2 & 0xc0u) >> 2)) != 0xa0u) [[unlikely]] {
-              cur = saved;
-              return false;
-            }
-            cur[0] = static_cast<char>(u);
-            cur[1] = static_cast<char>(b1);
-            cur[2] = static_cast<char>(b2);
-            cur += 3;
-            j += 3;
-          } else if (u >= 0xc2 && u <= 0xdf) {
-            if (j + 1 >= len || (static_cast<unsigned char>(src[j + 1]) & 0xc0u) != 0x80u)
-                [[unlikely]] {
-              cur = saved;
-              return false;
-            }
-            cur[0] = static_cast<char>(u);
-            cur[1] = src[j + 1];
-            cur += 2;
-            j += 2;
-          } else {
-            cur = saved;
-            return write_escaped_string(s, j);
-          }
-        }
-        *cur++ = '"';
-        return true;
-      }
-      *cur++ = static_cast<char>(c);
-    }
-    *cur++ = '"';
-    return true;
-  }
-};
+template <class W>
+using DirectObject = ::hosq::detail::DirectObject<W, accepts_key, /*AllowNull=*/true>;
 
 template <auto Config>
 struct FastEmitter {
   static constexpr auto MaxDepth = Writer<Config>::options.max_depth;
   static constexpr auto CheckUtf8 = Writer<Config>::options.check_utf8;
-  FastBuf<CheckUtf8> buf;
+  ::hosq::detail::QuotedOutput<CheckUtf8> buf;
 
   template <class T>
   static consteval auto avg_storage_size() noexcept -> std::size_t {
@@ -1460,12 +1240,37 @@ struct FastEmitter {
     return sum;
   }
 
+  template <std::size_t Width, class Seq>
+  auto emit_long_numbers(const Seq& values) -> bool {
+    buf.ensure(1);
+    *buf.cur++ = '[';
+    for (std::size_t i = 0; i < values.size();) {
+      const auto stop = i + buf.template batch<Width>(values.size() - i);
+      auto* cur = buf.cur;
+      for (; i < stop; ++i) {
+        if (i) *cur++ = ',';
+        if constexpr (std::integral<typename Seq::value_type>) {
+          cur = Writer<Config>::write_record_integer(cur, values[i]);
+        } else {
+          const auto val = values[i];
+          if (!std::isfinite(val)) return false;
+          cur = ::hosq::detail::format_real(cur, cur + 32, static_cast<double>(val)).ptr;
+        }
+      }
+      buf.cur = cur;
+    }
+    buf.ensure(1);
+    *buf.cur++ = ']';
+    return true;
+  }
+
   template <class Seq>
   HOSQ_ALWAYS_INLINE auto emit_sequence(const Seq& v, std::size_t depth) -> bool {
     using T = typename Seq::value_type;
     if (depth >= MaxDepth) [[unlikely]]
       return false;
     if constexpr (std::integral<T> && !std::same_as<T, bool>) {
+      if (v.size() > 64) return emit_long_numbers<22>(v);
       buf.ensure(v.size() * 22 + 2);
       char* cur = buf.cur;
       *cur++ = '[';
@@ -1477,6 +1282,7 @@ struct FastEmitter {
       buf.cur = cur;
       return true;
     } else if constexpr (std::floating_point<T>) {
+      if (v.size() > 64) return emit_long_numbers<34>(v);
       buf.ensure(v.size() * 34 + 2);
       char* cur = buf.cur;
       *cur++ = '[';
@@ -1553,9 +1359,7 @@ struct FastEmitter {
     if (depth >= MaxDepth) [[unlikely]]
       return false;
     const auto& entries = v.entries();
-    std::size_t est = 2 + entries.size() * 6;
-    for (const auto& kv : entries) est += kv.first.size() + kv.second.size();
-    buf.ensure(est + 68);
+    buf.ensure(2);
     *buf.cur++ = '{';
     for (std::size_t i = 0; i < entries.size(); ++i) {
       if (i != 0) *buf.cur++ = ',';
@@ -1582,27 +1386,29 @@ struct FastEmitter {
     }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
   }
 
+  // Strings can expand and move the output buffer. Precompute the space to
+  // leave for later fields and the closing brace at every string boundary.
   template <class T>
-  static consteval auto object_fixed_bound() noexcept -> std::size_t {
+  static consteval auto scalar_suffix_bounds() {
     using Tuple = decltype(::hosq::detail::as_tuple(std::declval<const T&>()));
-    return []<std::size_t... I>(std::index_sequence<I...>) -> std::size_t {
-      std::size_t sum = 2;
-      ((sum += []<std::size_t Idx>() -> std::size_t {
-         using Entry = std::remove_cvref_t<std::tuple_element_t<Idx, Tuple>>;
-         using S = typename Entry::value_type::storage_type;
-         std::size_t vbound = 0;
-         if constexpr (std::same_as<S, bool> || std::same_as<S, std::nullptr_t>)
-           vbound = 5;
-         else if constexpr (std::integral<S>)
-           vbound = 24;
-         else if constexpr (std::floating_point<S>)
-           vbound = 36;
-         else if constexpr (std::same_as<S, std::string> || std::same_as<S, std::string_view>)
-           vbound = 2;
-         return Entry::key_literal.size() + 4 + vbound;
-       }.template operator()<I>()),
-       ...);
-      return sum;
+    return []<std::size_t... I>(std::index_sequence<I...>) -> auto {
+      constexpr auto member_bound = []<class Entry>() -> std::size_t {
+        using S = typename Entry::value_type::storage_type;
+        constexpr auto prefix = Entry::key_literal.size() + 4;
+        if constexpr (std::same_as<S, bool> || std::same_as<S, std::nullptr_t>)
+          return prefix + 5;
+        else if constexpr (std::integral<S>)
+          return prefix + 24;
+        else if constexpr (std::floating_point<S>)
+          return prefix + 36;
+        else
+          return prefix + 2;
+      };
+      std::array<std::size_t, sizeof...(I) + 1> bounds{
+          member_bound.template operator()<std::remove_cvref_t<std::tuple_element_t<I, Tuple>>>()...,
+          sizeof...(I) == 0 ? 2u : 1u};
+      for (auto i = sizeof...(I); i > 0; --i) bounds[i - 1] += bounds[i];
+      return bounds;
     }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
   }
 
@@ -1611,21 +1417,9 @@ struct FastEmitter {
     if (depth >= MaxDepth) [[unlikely]]
       return false;
     if constexpr (is_scalar_only_object<T>()) {
-      constexpr std::size_t fixed = object_fixed_bound<T>();
+      static constexpr auto bounds = scalar_suffix_bounds<T>();
+      buf.ensure(bounds[0]);
       auto tup = ::hosq::detail::as_tuple(obj);
-      std::size_t str_bytes = 0;
-      std::apply(
-          [&](const auto&... entry) -> void {
-            (([&]() -> void {
-               using S = typename std::remove_cvref_t<decltype(entry)>::value_type::storage_type;
-               if constexpr (std::same_as<S, std::string> || std::same_as<S, std::string_view>) {
-                 str_bytes += (*entry).size() + 68;
-               }
-             }()),
-             ...);
-          },
-          tup);
-      buf.ensure(fixed + str_bytes);
       constexpr std::size_t kCount = std::tuple_size_v<decltype(tup)>;
       char* cur = buf.cur;
       bool ok = true;
@@ -1667,7 +1461,7 @@ struct FastEmitter {
             return true;
           } else {
             buf.cur = cur;
-            if (!buf.write_string(v)) return false;
+            if (!buf.write_string(v, bounds[Idx + 1])) return false;
             cur = buf.cur;
             return true;
           }
@@ -1732,41 +1526,21 @@ template <class T>
 inline auto Writer<Config>::try_encode_document(const T& value) -> bool {
   // Let single-field flat record-array documents (e.g., HosqDoc) use the
   // specialized write_records fast path.
-  constexpr bool is_single_record_array = []() consteval -> bool {
-    if constexpr (!::hosq::detail::ObjectSchemaT<T>) {
-      return false;
-    } else {
-      using Tuple = decltype(::hosq::detail::as_tuple(std::declval<const T&>()));
-      if constexpr (std::tuple_size_v<Tuple> != 1) {
-        return false;
-      } else {
-        using Entry = std::remove_cvref_t<std::tuple_element_t<0, Tuple>>;
-        using Storage = typename Entry::value_type::storage_type;
-        if constexpr (::hosq::detail::is_specialization_v<Storage, std::vector>) {
-          return compact_detail::is_record<Writer<Config>, typename Storage::value_type>();
-        }
-        return false;
-      }
-    }
-  }();
+  constexpr bool is_single_record_array =
+      ::hosq::detail::record_encode::is_single_record_array<Writer, T,
+                                                            compact_detail::NativeAdapter<Writer>>();
   if constexpr (is_single_record_array || !compact_detail::NativeAdapter<Writer<Config>> ||
-                !fast_doc_detail::DirectObject::accepts<T>()) {
+                !fast_doc_detail::DirectObject<Writer>::template accepts<T>()) {
     return false;
   } else {
     if (!output_.empty() || error_.has_error() || finished_ || pending_.active || depth_ != 0 ||
         root_written_) [[unlikely]]
       return false;
 
-    const std::size_t est = fast_doc_detail::FastEmitter<Config>::estimate_object_size(value) + 64;
-    const std::size_t initial = std::max<std::size_t>(output_.capacity(), est);
-    fast_doc_detail::resize_output(output_, initial);
-    fast_doc_detail::FastEmitter<Config> emitter{
-        .buf = {.out = &output_, .cur = output_.data(), .end = output_.data() + output_.size()}};
-    if (!emitter.emit_object(value, 0)) [[unlikely]] {
-      output_.clear();
+    using Emitter = fast_doc_detail::FastEmitter<Config>;
+    Emitter emitter{.buf = {output_, value, Emitter::template estimate_object_size<T>}};
+    if (!emitter.buf.finish(emitter.emit_object(value, 0))) [[unlikely]]
       return false;
-    }
-    output_.resize(static_cast<std::size_t>(emitter.buf.cur - output_.data()));
     root_written_ = true;
     finished_ = true;
     return true;
@@ -1808,17 +1582,8 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
     return t;
   }();
 
-  struct DomBuf {
-    std::string* out;
-    char* cur;
-    char* end;
-
-    [[gnu::noinline]] void grow(std::size_t need) { fast_doc_detail::grow_output(*this, need); }
-
-    HOSQ_ALWAYS_INLINE void ensure(std::size_t n) {
-      if (std::cmp_less(end - cur, n)) [[unlikely]]
-        grow(n);
-    }
+  struct DomBuf : ::hosq::detail::DirectOutput {
+    using DirectOutput::DirectOutput;
 
 #if defined(__APPLE__) && defined(__aarch64__)
     // Reverse the order of full blocks to reduce sensitivity to the relative
@@ -1834,6 +1599,9 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
 
     void write_escaped_tail(const char* p, const char* s_end) {
       ensure(static_cast<std::size_t>(s_end - p) * 6 + 68);
+      // The bound above covers the entire suffix. Advance a local cursor
+      // until the closing quote so byte stores cannot alias the cursor.
+      auto* dst = cur;
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
       const auto check16 = [](uint8x16_t v) noexcept -> uint8x16_t {
         return vorrq_u8(vorrq_u8(vcltq_u8(v, vdupq_n_u8(0x20)), vceqq_u8(v, vdupq_n_u8('"'))),
@@ -1843,30 +1611,30 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
         const auto c = static_cast<unsigned char>(*p++);
         const char esc = kEscTable[c];
         if (esc != 1) [[likely]] {
-          cur[0] = '\\';
-          cur[1] = esc;
-          cur += 2;
+          dst[0] = '\\';
+          dst[1] = esc;
+          dst += 2;
         } else {
-          cur += ::hosq::detail::string_codec::write_escape(cur, c);
+          dst += ::hosq::detail::string_codec::write_escape(dst, c);
         }
       }
       while (s_end - p >= 16) {
         const auto v = vld1q_u8(::hosq::detail::byte_data(p));
         const auto narrow = vshrn_n_u16(vreinterpretq_u16_u8(check16(v)), 4);
         auto mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0) & 0x1111111111111111ULL;
-        vst1q_u8(::hosq::detail::byte_data(cur), v);
+        vst1q_u8(::hosq::detail::byte_data(dst), v);
         std::size_t prev = 0;
         while (mask) {
           const auto idx = static_cast<std::size_t>(std::countr_zero(mask)) >> 2;
-          cur += idx - prev;
+          dst += idx - prev;
           const auto c = static_cast<unsigned char>(p[idx]);
           const char esc = kEscTable[c];
           if (esc != 1) [[likely]] {
-            cur[0] = '\\';
-            cur[1] = esc;
-            cur += 2;
+            dst[0] = '\\';
+            dst[1] = esc;
+            dst += 2;
           } else {
-            cur += ::hosq::detail::string_codec::write_escape(cur, c);
+            dst += ::hosq::detail::string_codec::write_escape(dst, c);
           }
           prev = idx + 1;
           // Adjacent escapes leave no plain bytes between them.
@@ -1877,11 +1645,11 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
             static constexpr uint8x16_t lanes = {0, 1, 2,  3,  4,  5,  6,  7,
                                                  8, 9, 10, 11, 12, 13, 14, 15};
             const auto indices = vaddq_u8(lanes, vdupq_n_u8(static_cast<std::uint8_t>(prev)));
-            vst1q_u8(::hosq::detail::byte_data(cur), vqtbl1q_u8(v, indices));
+            vst1q_u8(::hosq::detail::byte_data(dst), vqtbl1q_u8(v, indices));
           }
           mask &= mask - 1;
         }
-        cur += 16 - prev;
+        dst += 16 - prev;
         p += 16;
       }
 #endif
@@ -1890,17 +1658,18 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
         const char esc = kEscTable[c];
         if (esc != 0) [[unlikely]] {
           if (esc != 1) [[likely]] {
-            cur[0] = '\\';
-            cur[1] = esc;
-            cur += 2;
+            dst[0] = '\\';
+            dst[1] = esc;
+            dst += 2;
           } else {
-            cur += ::hosq::detail::string_codec::write_escape(cur, c);
+            dst += ::hosq::detail::string_codec::write_escape(dst, c);
           }
         } else {
-          *cur++ = static_cast<char>(c);
+          *dst++ = static_cast<char>(c);
         }
       }
-      *cur++ = '"';
+      *dst++ = '"';
+      cur = dst;
     }
 
     void write_string(std::string_view s) {
@@ -2009,10 +1778,7 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
 
   // The arena already includes the wire punctuation on a fresh parse.
   // Allow for quotes and separators on edited or compacted documents.
-  const std::size_t initial =
-      std::max(start + arena.size() + nodes.size() * 3 + 128, output_.capacity());
-  fast_doc_detail::resize_output(output_, initial);
-  DomBuf buf{&output_, output_.data() + start, output_.data() + output_.size()};
+  DomBuf buf{output_, start + arena.size() + nodes.size() * 3 + 128};
 
   if (depth_ > 0 && frame().kind == FrameKind::array && frame().has_value) {
     buf.ensure(1);
@@ -2290,13 +2056,15 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
           }
 #endif
           if (first_kind == DomKind::Int64) {
-            ensure_local(static_cast<std::size_t>(ctn_count) * 22 + 4);
+            // Arrays of short integers need much less than their worst-case
+            // width. Check each value before advancing the local cursor.
             // Walk adjacent siblings directly while the links confirm the
             // next index. Keep the null sentinel out of the expected range.
             if (ctn_count > 8 && ctn_count < ::hosq::detail::kDomNullIdx - pos) {
               const auto* node = nodes_ptr + pos;
               for (std::uint32_t next = pos + 1;
                    node->kind == DomKind::Int64 && node->next_sibling == next; ++node, ++next) {
+                ensure_local(22);
                 cur = write_array_integer(cur, std::bit_cast<std::int64_t>(node->bits()));
                 *cur++ = ',';
               }
@@ -2308,6 +2076,7 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
                 // The preceding element has already emitted the comma.
                 break;
               }
+              ensure_local(22);
               cur = write_array_integer(cur, std::bit_cast<std::int64_t>(n.bits()));
               pos = n.next_sibling;
               if (pos == ::hosq::detail::kDomNullIdx) [[unlikely]]
@@ -2315,13 +2084,20 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
               *cur++ = ',';
             }
           } else if (first_kind == DomKind::Double) {
-            ensure_local(static_cast<std::size_t>(ctn_count) * 34 + 4);
+            // Short vectors are common. Check their capacity in one go.
+            ensure_local(std::min<std::size_t>(ctn_count, 64) * 34 + 4);
+            unsigned left = 64;
             for (;;) {
               const auto& n = nodes_ptr[pos];
               if (n.kind != DomKind::Double) [[unlikely]] {
                 // The preceding element has already emitted the comma.
                 break;
               }
+              if (left == 0) {
+                ensure_local(64 * 34 + 4);
+                left = 64;
+              }
+              --left;
               const auto d = std::bit_cast<double>(n.bits());
               if (n.aux != 0) {
                 cur = write_fixed(cur, d);
@@ -2432,11 +2208,8 @@ inline auto Writer<Config>::write_dom(DomView dom) -> bool {
       }
     }
   }
-  if (!ok) {
-    output_.resize(start);
-    return ::hosq::detail::encode_dom_node(dom, *this);
-  }
-  output_.resize(static_cast<std::size_t>(cur - output_.data()));
+  buf.cur = cur;
+  if (!buf.finish(ok)) return ::hosq::detail::encode_dom_node(dom, *this);
   after_value();
   return true;
 }

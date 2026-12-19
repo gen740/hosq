@@ -39,6 +39,85 @@ auto bson_document(std::string_view elements) -> std::string {
   return out;
 }
 
+auto bson_text(std::string_view key, std::string_view text) -> std::string {
+  return bson_element(0x02, key, little_endian(text.size() + 1) + std::string(text) + '\0');
+}
+
+template <class Value = types::String>
+struct BsonMessages {
+  Field<"messages", types::Mapping<types::String, Value>> messages;
+  Field<"id", types::Int32> id;
+};
+
+auto message_wire(std::string_view pairs) -> std::string {
+  return bson_document(bson_element(0x03, "messages", bson_document(pairs)) +
+                       bson_element(0x10, "id", little_endian(11)));
+}
+
+TEST(BsonMappings, ViewsKeepOrderAndResumeAtTheFollowingField) {
+  using namespace std::string_view_literals;
+  Document<BsonMessages<>> doc;
+  std::string pairs = bson_text("", "") + bson_text("same", "a\0b"sv) + bson_text("same", "雨");
+  for (std::size_t n = 0; n < 33; ++n) {
+    const auto prefix = std::string(n, 'a');
+    pairs += bson_text(prefix, "x") + bson_text(prefix + "語", "日本語");
+  }
+  doc.assign(message_wire(pairs));
+  ASSERT_FALSE(parse<bson::Reader<>>(doc));
+  EXPECT_EQ(*doc->id, 11);
+  const auto& entries = doc->messages.entries();
+  ASSERT_EQ(entries.size(), 69u);
+  EXPECT_TRUE(entries.front().first.empty());
+  EXPECT_TRUE(entries.front().second.empty());
+  EXPECT_EQ(entries[1].second, "a\0b"sv);
+  EXPECT_EQ(entries[2].second, "雨");
+  std::string encoded;
+  ASSERT_FALSE(dump<bson::Writer<>>(doc, encoded));
+  EXPECT_EQ(encoded, message_wire(pairs));
+
+  doc.reset();
+  doc.assign(message_wire(""));
+  ASSERT_FALSE(parse<bson::Reader<>>(doc));
+  EXPECT_TRUE(doc->messages.empty());
+  EXPECT_EQ(*doc->id, 11);
+}
+
+TEST(BsonMappings, FailedPairPreservesDiagnosticsAndCustomValidation) {
+  // An explicit UTF-8 step also runs when the reader trusts the input.
+  using Validated =
+      Elem<scan::scalar | decode::string_source | validate::utf8 | store::assign, encode::value>;
+  using Trusted = bson::Reader<bson::ParseOption().check_utf8(false)>;
+  const auto prefix = bson_text("first", "ok");
+  const auto bad_text = bson_text("bad", "\xed\xa0\x80");
+  for (const auto& tail :
+       {bson_text("a\xff", "v"), bson_text("12345678\x80", "v"),
+        bson_text("1234567890123456\xc0", "v"), bad_text,
+        bson_element(0x10, "bad", little_endian(9)),
+        bson_element(0x02, "bad", little_endian(2) + "ab"),
+        bson_element(0x02, "bad", little_endian(0x80000000u)), std::string("\x02unterminated")}) {
+    const auto wire = message_wire(prefix + tail);
+    Document<BsonMessages<>> doc;
+    Document<BsonMessages<Validated>> reference;
+    doc.assign(wire);
+    reference.assign(wire);
+    const auto actual = parse<bson::Reader<>>(doc);
+    const auto expected = parse<bson::Reader<>>(reference);
+    ASSERT_TRUE(expected);
+    EXPECT_EQ(actual.code, expected.code);
+    EXPECT_EQ(actual.offset, expected.offset);
+    EXPECT_EQ(actual.detail, expected.detail);
+    EXPECT_EQ(actual.path, expected.path);
+    EXPECT_FALSE(doc);
+  }
+  Document<BsonMessages<>> doc;
+  Document<BsonMessages<Validated>> checked;
+  doc.assign(message_wire(prefix + bad_text));
+  checked.assign(message_wire(prefix + bad_text));
+  ASSERT_FALSE(parse<Trusted>(doc));
+  EXPECT_EQ(doc->messages.entries().back().second, "\xed\xa0\x80");
+  EXPECT_EQ(parse<Trusted>(checked).code, ErrorCode::invalid_utf8);
+}
+
 struct TypedArrays {
   hosq::Field<"readings", cursor_test::List<types::Int32>> readings;
   hosq::Field<"id", types::Int32> id;
@@ -80,6 +159,36 @@ TEST(BsonTypedArrays, WireAndLengthBoundaries) {
 
     EXPECT_EQ((*decoded.readings), values);
     EXPECT_EQ(*decoded.id, 23);
+  }
+}
+
+TEST(BsonTypedArrays, NestedStringLengthsExcludeTheArrayTerminator) {
+  using namespace std::string_view_literals;
+
+  struct Row {
+    Field<"names", cursor_test::List<cursor_test::Text>> names;
+  };
+
+  const auto wire = [](std::uint32_t n, std::string_view bytes) -> std::string {
+    auto item = bson_element(0x02, "0", little_endian(n) + std::string(bytes));
+    return bson_document(bson_element(0x04, "names", bson_document(item)));
+  };
+  Row row;
+  const auto valid = wire(4, "a\0b\0"sv);
+  ASSERT_FALSE(hosq::detail::parse_value<bson::Reader<>>(row, valid));
+  ASSERT_EQ(row.names->size(), 1u);
+  EXPECT_EQ(row.names->front(), "a\0b"sv);
+
+  for (const auto& invalid :
+       {wire(0, ""sv), wire(4, "a\0b"sv), wire(3, "a\0b"sv), wire(0x80000000u, "\0"sv)}) {
+    Row typed;
+    Elem<decode::dom | store::assign, encode::dom> dom;
+    const auto error = hosq::detail::parse_value<bson::Reader<>>(typed, invalid);
+    ASSERT_TRUE(error);
+    const auto dom_error = hosq::detail::parse_value<bson::Reader<>>(dom, invalid);
+    EXPECT_EQ(dom_error.code, error.code);
+    EXPECT_EQ(dom_error.offset, error.offset);
+    EXPECT_EQ(dom_error.detail, error.detail);
   }
 }
 
@@ -196,6 +305,38 @@ TEST(BsonTypedArrays, Int64WriterKeepsPartialOutputAtLimit) {
             std::string(4, '\0') +
                 bson_element('\x04', "a",
                              std::string(4, '\0') + bson_element('\x12', "0", little_endian(1, 8))));
+}
+
+TEST(BsonTypedArrays, DocumentViewsCheckAllWideIntegersBeforeNarrowing) {
+  struct Series {
+    Field<"a", types::Array<types::Int32>> a;
+  };
+
+  Document<Series> doc;
+  std::string prefix;
+  const auto add = [](unsigned i, std::int64_t n) -> std::string {
+    return bson_element(0x12, std::to_string(i), little_endian(static_cast<std::uint64_t>(n), 8));
+  };
+  for (unsigned i = 0; i < 1024; ++i) prefix += add(i, -static_cast<std::int64_t>(i));
+  auto read = [&](const std::string& tail) -> Error {
+    doc.reset();
+    doc.assign(bson_document(bson_element(0x04, "a", bson_document(prefix + tail))));
+    return parse<bson::Reader<>>(doc);
+  };
+  constexpr std::int64_t low = std::numeric_limits<std::int32_t>::min();
+  constexpr std::int64_t high = std::numeric_limits<std::int32_t>::max();
+  for (auto n : {low, high}) {
+    ASSERT_FALSE(read(add(1024, n)));
+    ASSERT_EQ(doc->a->size(), 1025u);
+    EXPECT_EQ((*doc->a)[1000], -1000);
+    EXPECT_EQ(doc->a->back(), n);
+  }
+  for (const auto& bad : {add(1024, low - 1), add(1024, high + 1), add(1025, 0)}) {
+    EXPECT_TRUE(read(bad));
+    EXPECT_FALSE(doc);
+  }
+  ASSERT_FALSE(read(bson_element(0x10, "1024", little_endian(7))));
+  EXPECT_EQ(doc->a->back(), 7);
 }
 
 TEST(BsonTypedArrays, Int64ReaderChecksMixedWidthsAndCanonicalIndices) {

@@ -132,16 +132,14 @@ struct Pipeline {
   // Steps share the same context as an lvalue, including temporary contexts.
   // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward)
   HOSQ_ALWAYS_INLINE static constexpr auto invoke(Arg input, Context&& ctx) {
-    constexpr auto first = std::get<0>(std::tuple{Fns...});
-    using First = std::remove_cvref_t<decltype(first)>;
+    using First = std::remove_cvref_t<std::tuple_element_t<0, std::tuple<decltype(Fns)...>>>;
     using Input = detail::step_input_t<Arg, First, Context>;
     constexpr auto run = []<auto FnHead, auto... FnTail>(Input input, Context& ctx)
                              HOSQ_ALWAYS_INLINE_ATTR -> decltype(auto) {
-      constexpr auto Fn = FnHead;
       // A terminal storage step may consume a known constructor directly.
       // A failed attempt falls through without moving or adapting input again.
       if constexpr (detail::use_fast_paths && sizeof...(FnTail) == 1) {
-        using Last = std::tuple_element_t<0, decltype(std::tuple{FnTail...})>;
+        using Last = std::remove_cvref_t<std::tuple_element_t<0, std::tuple<decltype(FnTail)...>>>;
         if constexpr (requires {
                         {
                           Last::template try_construct<Last, FnHead>(input, ctx)
@@ -151,15 +149,7 @@ struct Pipeline {
         }
       }
       return invoke_next<FnTail...>(ctx, [&]() HOSQ_ALWAYS_INLINE_ATTR -> decltype(auto) {
-        if constexpr (requires { Fn(std::move(input), ctx); }) {
-          return Fn(std::move(input), ctx);
-        } else if constexpr (requires { Fn(std::move(input)); }) {
-          return Fn(std::move(input));
-        } else {
-          static_assert(detail::always_false<decltype(FnHead)>,
-                        "Pipeline step must accept Fn(input, ctx) or "
-                        "Fn(input)");
-        }
+        return detail::step_call_t<FnHead, Context, Input>::invoke(ctx, std::move(input));
       });
     };
     return run.template operator()<Fns...>(
@@ -207,16 +197,8 @@ struct Pipeline {
   // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward)
   HOSQ_ALWAYS_INLINE static constexpr auto invoke(Context&& ctx) {
     return []<auto FnHead, auto... FnTail>(Context& ctx) HOSQ_ALWAYS_INLINE_ATTR -> decltype(auto) {
-      constexpr auto Fn = FnHead;
       return invoke_next<FnTail...>(ctx, [&]() HOSQ_ALWAYS_INLINE_ATTR -> decltype(auto) {
-        if constexpr (requires { Fn(ctx); }) {
-          return Fn(ctx);
-        } else if constexpr (requires { Fn(); }) {
-          return Fn();
-        } else {
-          static_assert(detail::always_false<decltype(FnHead)>,
-                        "Pipeline step must accept Fn(ctx) or Fn()");
-        }
+        return detail::StepCall<FnHead, Context>::invoke(ctx);
       });
     }.template operator()<Fns...>(ctx);
   }

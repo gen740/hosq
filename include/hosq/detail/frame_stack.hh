@@ -7,7 +7,6 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "hosq/frame_storage.hh"
 
@@ -78,17 +77,17 @@ class FixedFrameStack {
 // Dynamic frames keep a shallow prefix inline. Growth relocates all live
 // frames together so accessing the current frame never tests the depth.
 // Moving must retain the copy semantics below: data_ may point into local_.
-template <class Frame>
+template <class Frame, std::size_t Initial = 8>
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class GrowableFrames {
   static_assert(std::is_trivially_copyable_v<Frame>);
-  static constexpr std::size_t initial = 4;
-  std::array<Frame, initial> local_{};
+  static_assert(Initial != 0);
+  std::array<Frame, Initial> local_{};
   // The dynamically sized allocation uses the array deleter.
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
   std::unique_ptr<Frame[]> heap_;
   Frame* data_ = local_.data();
-  std::size_t size_ = 0, capacity_ = initial;
+  std::size_t size_ = 0, capacity_ = Initial;
 
  public:
   GrowableFrames() = default;
@@ -108,6 +107,18 @@ class GrowableFrames {
 
   [[nodiscard]] auto empty() const noexcept -> bool { return size_ == 0; }
 
+  [[nodiscard]] auto capacity() const noexcept -> std::size_t { return capacity_; }
+
+  void truncate(std::size_t n) noexcept {
+    assert(n <= size_);
+    size_ = n;
+  }
+
+  auto operator[](std::size_t index) noexcept -> Frame& {
+    assert(index < size_);
+    return data_[index];
+  }
+
   auto operator[](std::size_t index) const noexcept -> const Frame& {
     assert(index < size_);
     return data_[index];
@@ -126,7 +137,7 @@ class GrowableFrames {
   void reserve(std::size_t n) {
     if (n <= capacity_) return;
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    auto next = std::make_unique<Frame[]>(n);
+    auto next = std::make_unique_for_overwrite<Frame[]>(n);
     std::copy_n(data_, size_, next.get());
     heap_ = std::move(next);
     data_ = heap_.get();
@@ -150,6 +161,6 @@ class GrowableFrames {
 
 template <class Frame, std::size_t Depth, FrameStorage Storage>
 using FrameStack = std::conditional_t<Storage == FrameStorage::fixed, FixedFrameStack<Frame, Depth>,
-                                      std::vector<Frame>>;
+                                      GrowableFrames<Frame>>;
 
 }  // namespace hosq::detail

@@ -21,6 +21,7 @@
 #include "hosq/dom.hh"
 #include "hosq/error.hh"
 #include "hosq/extended_value_types.hh"
+#include "hosq/format/json/detail/token_input.hh"
 #include "hosq/pipeline.hh"
 #include "hosq/pipeline/scan.hh"
 #include "hosq/pipeline/string.hh"
@@ -167,8 +168,7 @@ void prepare_dom_capture(DomData& data, const State& state, bool direct = false)
   auto* doc = document_storage(state);
   if (!doc || !doc->destination()) return;
   auto& source = DomInternalAccess::storage(*doc->destination());
-  data.nodes = std::move(source.nodes);
-  data.block = std::move(source.block);
+  data.take_nodes(source);
   if (direct && doc->input().size() < (std::uint64_t{1} << 48))
     data.wire.external = doc->input();
   else
@@ -253,48 +253,19 @@ auto append_dom_scalar(DomData& data, R& reader, typename R::state_type& state, 
     return true;
   };
 
-  // JSON readers classify scalars via JsonTokenContext (string vs literal).
   if constexpr (reader_traits_t<R>::format == Format::json) {
-    DecodeContext<void, R> ctx{reader, state};
-    const auto view = ext::ScanScalar<R>{}(ctx);
-    if (reader_error(reader, state)) return false;
-    if (tok.context == static_cast<std::uint8_t>(JsonTokenContext::string)) {
-      return append_dom_string_node(data, reader, state, scratch);
-    }
-    const auto raw = reader.input(state).as_string_view().substr(tok.offset, tok.length);
-    if (raw.empty()) {
-      report_reader_error(
-          reader, state,
-          {.code = ErrorCode::invalid_token, .offset = tok.offset, .detail = "empty JSON literal"});
-      return false;
-    }
-    if (raw.front() == 'n') {
-      std::nullptr_t nil{};
-      if (!ext::DecodeSemanticScalar<R>{}(view, ctx, nil)) return false;
-      push_dom_leaf(data, DomKind::Null, 0, 0, 0);
-      return true;
-    }
-    if (raw.front() == 't' || raw.front() == 'f') {
-      bool b = false;
-      if (!ext::DecodeSemanticScalar<R>{}(view, ctx, b)) return false;
-      push_dom_leaf(data, DomKind::Bool, static_cast<std::uint8_t>(b ? 1 : 0), 0, 0);
-      return true;
-    }
-    const bool has_float_syntax = raw.find_first_of(".eE") != std::string_view::npos;
-    SemanticNumber num{};
-    num.requested =
-        has_float_syntax ? SemanticNumber::Category::floating : SemanticNumber::Category::integer;
-    if (ext::DecodeSemanticScalar<R>{}(view, ctx, num)) return push_number(num);
-    // Large integer literals outside int64/uint64 range fall back to double.
-    if (!has_float_syntax && reader_error(reader, state).code == ErrorCode::out_of_range) {
-      if constexpr (requires { reader.clear_error(state); }) {
-        reader.clear_error(state);
-        num = {};
-        num.requested = SemanticNumber::Category::floating;
-        if (ext::DecodeSemanticScalar<R>{}(view, ctx, num)) return push_number(num);
-      }
-    }
-    return false;
+    return ::hosq::detail::read_json_token(
+        reader, state,
+        [&]() -> bool { return append_dom_string_node(data, reader, state, scratch); },
+        [&]<class T>(const T& value) -> bool {
+          if constexpr (std::same_as<T, SemanticNumber>)
+            return push_number(value);
+          else if constexpr (std::same_as<T, bool>)
+            push_dom_leaf(data, DomKind::Bool, static_cast<std::uint8_t>(value), 0, 0);
+          else
+            push_dom_leaf(data, DomKind::Null, 0, 0, 0);
+          return true;
+        });
   } else {
     using C = NativeContext;
     const auto ctx_kind = static_cast<C>(tok.context);

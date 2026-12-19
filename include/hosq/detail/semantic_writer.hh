@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "hosq/detail/conversion/escape_string.hh"
 #include "hosq/detail/conversion/utf8.hh"
 #include "hosq/detail/encode_fwd.hh"
 #include "hosq/detail/input_view.hh"
@@ -264,13 +265,6 @@ struct WriterErrorAccess<W> {
 
 namespace hosq::detail {
 
-template <class Pipe>
-struct IsValueEncodePipeline : std::false_type {};
-
-template <auto S>
-  requires std::same_as<std::remove_cvref_t<decltype(S)>, encode::detail::ValueImpl>
-struct IsValueEncodePipeline<Pipeline<S>> : std::true_type {};
-
 // Reusable native step. Format-specific specializations inherit this overload
 // so unsupported schemas keep the original (const, non-copying) path.
 template <class W, auto Step>
@@ -287,15 +281,8 @@ struct SemanticEncodeStep {
                   }) {
       using Elem = typename StepT::element_type;
       using Item = typename T::value_type;
-      using Pipe = typename Elem::encoder_type;
-      if constexpr (IsValueEncodePipeline<Pipe>::value && requires {
-                      requires std::same_as<typename ext::InputView<Item>::identity_view,
-                                            ext::InputView<Item>>;
-                      requires std::same_as<typename ext::EncodePipeline<W, Pipe>::default_pipeline,
-                                            ext::EncodePipeline<W, Pipe>>;
-                      requires std::same_as<typename ext::EncodeValue<W>::native_adapter,
-                                            ext::EncodeValue<W>>;
-                    }) {
+      if constexpr (DefaultValueElement<W, Elem> && NativeValueEncoder<W> &&
+                    std::same_as<Item, typename Elem::storage_type>) {
         if constexpr (requires { writer.try_write_real_array(std::span<const Item>(input)); }) {
           // A speculative bulk writer may decline before touching the stream.
           if (writer.try_write_real_array(std::span<const Item>(input))) return;

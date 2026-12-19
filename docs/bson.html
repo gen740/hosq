@@ -56,6 +56,7 @@
 <p id="matrix"><a href="type-mapping.html">Compare field types across formats →</a></p>
 <h2 id="options">Reader and writer options</h2>
 <p>The reader checks UTF-8 and limits nesting to 64 levels by default. Set <code>check_duplication</code> to reject duplicate DOM keys. See <a href="reader.html#defaults">reader defaults</a>.</p>
+<p>For a translation table, use <code>hosq::types::Mapping&lt;hosq::types::String, hosq::types::String&gt;</code> inside a <code>Document</code>. The default reader validates each string once and keeps views into the BSON input. Finish using those views before <code>reset()</code>. The <a href="document.html#reuse">reuse example</a> shows how to keep the entry vector’s capacity.</p>
 <figure class="listing"><figcaption><span>Configure BSON options</span><span class="language">C++</span></figcaption>
 <pre tabindex="0"><code class="language-cpp">namespace fmt = hosq::bson;
 using Reader = fmt::Reader&lt;fmt::ReaderOptions{.check_utf8 = true}&gt;;

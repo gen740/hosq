@@ -12,6 +12,7 @@
 #include "hosq/detail/buffered_binary_writer.hh"
 #include "hosq/detail/byte_data.hh"
 #include "hosq/detail/conversion/temporal.hh"
+#include "hosq/detail/direct_output.hh"
 #include "hosq/detail/record_reserve.hh"
 #include "hosq/detail/semantic_record_writer.hh"
 #include "hosq/detail/semantic_writer.hh"
@@ -222,6 +223,12 @@ namespace hosq {
 template <auto D, std::size_t O>
 struct WriterTraits<bson::Writer<D, O>> {
   template <class T>
+  static constexpr auto document_size_hint(std::size_t n, const T&) noexcept -> std::size_t {
+    if constexpr (O != 0x7fffffffULL) return 0;
+    return n + 256;
+  }
+
+  template <class T>
   static auto try_encode_document(bson::Writer<D, O>& w, const T& value) -> bool {
     if constexpr (bson::Writer<D, O>::options.shortest_numbers) return false;
     return w.try_stage_document(value);
@@ -356,7 +363,7 @@ template <class Row>
 void Writer<Config, MaxOutput>::write_records(std::span<const Row> rows) {
   if (!::hosq::detail::encode_token(*this, TokenType::ArrayBegin)) return;
   if constexpr (MaxOutput == 0x7fffffffULL) {
-    if (::hosq::detail::record_encode::starts_with_long_text(rows) &&
+    if ((rows.size() >= 128 || ::hosq::detail::record_encode::starts_with_long_text(rows)) &&
         !contains_record_output(rows)) {
       reserve_for_record_array(rows);
       if (try_append_rows_in_reserved_output(rows)) {
@@ -1258,49 +1265,13 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
   const std::size_t limit =
       MaxOutput < this->output_.max_size() ? MaxOutput : this->output_.max_size();
 
-  struct DomBuf {
-    std::string* out;
-    char* cur;
-    char* end;
-
-    [[gnu::noinline]] void grow(std::size_t need) {
-      const auto used = static_cast<std::size_t>(cur - out->data());
-      std::size_t next = out->size() * 2;
-      if (next < used + need) next = used + need + 256;
-#if defined(__cpp_lib_string_resize_and_overwrite) && \
-    __cpp_lib_string_resize_and_overwrite >= 202110L
-      out->resize_and_overwrite(next,
-                                [](char*, std::size_t n) noexcept -> std::size_t { return n; });
-#else
-      out->resize(next);
-#endif
-      cur = out->data() + used;
-      end = out->data() + out->size();
-    }
-
-    HOSQ_ALWAYS_INLINE void ensure(std::size_t n) {
-      if (std::cmp_less(end - cur, n)) [[unlikely]]
-        grow(n);
-    }
-  };
-
-  const std::size_t initial =
-      std::max(start + arena.size() + nodes.size() * 14 + 64, this->output_.capacity());
-#if defined(__cpp_lib_string_resize_and_overwrite) && \
-    __cpp_lib_string_resize_and_overwrite >= 202110L
-  this->output_.resize_and_overwrite(initial,
-                                     [](char*, std::size_t n) noexcept -> std::size_t { return n; });
-#else
-  this->output_.resize(initial);
-#endif
-  DomBuf buf{&this->output_, this->output_.data() + start,
-             this->output_.data() + this->output_.size()};
+  ::hosq::detail::DirectOutput buf{this->output_, start + arena.size() + nodes.size() * 14 + 64};
 
   auto emit_doc = [&](auto&& self, std::size_t idx, bool is_array, std::size_t cur_depth) -> bool {
     if (cur_depth >= MaxDepth) [[unlikely]]
       return false;
     buf.ensure(5);
-    const auto doc_start = static_cast<std::size_t>(buf.cur - buf.out->data());
+    const auto doc_start = static_cast<std::size_t>(buf.cur - this->output_.data());
     buf.cur += 4;  // placeholder for int32 document length
 
     auto emit_elem = [&](std::size_t v_idx, const char* key_ptr, std::size_t key_len) -> bool {
@@ -1421,18 +1392,15 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
 
     buf.ensure(1);
     *buf.cur++ = '\0';
-    const auto doc_end = static_cast<std::size_t>(buf.cur - buf.out->data());
+    const auto doc_end = static_cast<std::size_t>(buf.cur - this->output_.data());
     const auto doc_size = doc_end - doc_start;
     if (doc_size > 0x7fffffffULL || doc_end > limit) return false;
-    store_le32(buf.out->data() + doc_start, static_cast<std::uint32_t>(doc_size));
+    store_le32(this->output_.data() + doc_start, static_cast<std::uint32_t>(doc_size));
     return true;
   };
 
-  if (!emit_doc(emit_doc, root_idx, false, 0)) {
-    this->output_.resize(start);
+  if (!buf.finish(emit_doc(emit_doc, root_idx, false, 0)))
     return ::hosq::detail::encode_dom_node(dom, *this);
-  }
-  this->output_.resize(static_cast<std::size_t>(buf.cur - this->output_.data()));
   root_ = true;
   return true;
 }

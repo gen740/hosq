@@ -209,6 +209,47 @@ TEST(CliReader, OptionalAliasRejectsDuplicateCanonicalAndAliasKey) {
   EXPECT_FALSE(from_cli.name.has_value());
 }
 
+TEST(CliReader, ClustersAndLongOptionsKeepArgumentBoundaries) {
+  FullApp app;
+  auto err = detail::parse_value<cli::Reader<FullApp>>(
+      app, R"(-vj=-12 --host= --port 9000 "a b" c\ d 'e\f' -- -v)");
+  ASSERT_FALSE(err) << err.detail;
+  EXPECT_TRUE(*app.verbose);
+  EXPECT_EQ(*app.jobs, -12);
+  EXPECT_EQ(*app.host, "");
+  EXPECT_EQ(*app.port, 9000U);
+  EXPECT_EQ(*app.files, (std::vector<std::string>{"a b", "c d", "e\\f", "-v"}));
+}
+
+TEST(CliReader, PendingStringViewsSurviveArgumentGrowth) {
+  FullApp app;
+  const std::string long_name(4096, 'p');
+  std::string input = "-H 'a b' -- " + long_name;
+  for (int i = 0; i < 100; ++i) input += " 'x y' plain";
+  auto error = detail::parse_value<cli::Reader<FullApp>>(app, input);
+  ASSERT_FALSE(error) << error.detail;
+  input.assign(input.size(), 'z');
+  EXPECT_EQ(*app.host, "a b");
+  const auto& values = *app.files;
+  ASSERT_TRUE(values.has_value());
+  const auto& files = *values;
+  ASSERT_EQ(files.size(), 201u);
+  EXPECT_EQ(files.front(), long_name);
+  EXPECT_EQ(files[199], "x y");
+  EXPECT_EQ(files.back(), "plain");
+}
+
+TEST(CliReader, ReportsTheOffendingShortOptionWithinACluster) {
+  FullApp app;
+  const auto missing = detail::parse_value<cli::Reader<FullApp>>(app, "-vj");
+  EXPECT_EQ(missing.code, ErrorCode::unexpected_eof);
+  EXPECT_EQ(missing.offset, 2u);
+  EXPECT_EQ(missing.detail, "missing value for short CLI option");
+  const auto unknown = detail::parse_value<cli::Reader<FullApp>>(app, "  -vz");
+  EXPECT_EQ(unknown.code, ErrorCode::unknown_member);
+  EXPECT_EQ(unknown.offset, 4u);
+}
+
 TEST(CliReader, RejectsMalformedInputs) {
   FullApp app;
   EXPECT_TRUE(hosq::detail::parse_value<cli::Reader<FullApp>>(app, "--host \"unterminated"));

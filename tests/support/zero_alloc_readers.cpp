@@ -15,8 +15,11 @@
 #include "hosq/format/flexbuffers/reader.hh"
 #include "hosq/format/flexbuffers/writer.hh"
 #include "hosq/format/json/reader.hh"
+#include "hosq/format/json/writer.hh"
 #include "hosq/format/msgpack/reader.hh"
 #include "hosq/format/msgpack/writer.hh"
+#include "hosq/format/toml/reader.hh"
+#include "hosq/format/yaml/reader.hh"
 #include "hosq/hosq.hh"
 
 namespace {
@@ -42,7 +45,7 @@ auto allocate(std::size_t size) -> void* {
 }  // namespace
 
 // Only this standalone executable overrides allocation. Inputs and outputs
-// are set up before counting, with no warm-up of the Reader being tested.
+// are set up before counting. Only reuse tests prime their buffers.
 auto operator new(std::size_t size) -> void* { return allocate(size); }
 
 auto operator new[](std::size_t size) -> void* { return allocate(size); }
@@ -78,6 +81,148 @@ auto count_allocations(Run run) -> std::size_t {
   run();
   state.counting = false;
   return state.allocations;
+}
+
+void test_small_projection() {
+  struct Projection {
+    Field<"id", types::Int64> id;
+    Optional<"payload", types::String> payload;
+  };
+
+  const auto input = R"({"id":1,"payload":")" + std::string(131072, 'x') + R"("})";
+  Document<Projection> doc;
+  doc.assign(std::string_view(input));
+  check(!parse<json::Reader<>>(doc), "projection parse failed");
+  (*doc->payload).reset();
+  std::string output;
+  output.reserve(1024);
+  check(count_allocations([&]() -> void {
+          check(!dump<json::Writer<>>(doc, output), "projection write failed");
+        }) == 0,
+        "projection reserved the entire source");
+  check(output == R"({"id":1})", "projection contents changed");
+}
+
+struct SampleSeries {
+  Field<"samples", types::Array<types::Int64>> samples;
+};
+
+template <class Reader>
+void check_series_reuse(std::string_view input) {
+  hosq::Document<SampleSeries> doc;
+  auto read = [&]() -> void {
+    doc.assign(input);
+    check(!parse<Reader>(doc), "typed series parse failed");
+    const auto samples = *doc->samples;
+    check(samples.size() == 2048 && samples[32] == 32 && samples.back() == 2047,
+          "typed series contents changed");
+  };
+  read();
+  check(count_allocations([&]() -> void {
+          for (int i = 0; i < 3; ++i) {
+            doc.reset();
+            read();
+          }
+        }) == 0,
+        "typed series reallocated its backing storage");
+}
+
+void test_series_reuse() {
+  std::array<std::int64_t, 2048> numbers{};
+  std::string list;
+  for (std::size_t i = 0; i < numbers.size(); ++i) {
+    numbers[i] = static_cast<std::int64_t>(i);
+    if (i != 0) list += ", ";
+    list += std::to_string(i);
+  }
+  check_series_reuse<json::Reader<>>("{\"samples\":[" + list + "]}");
+  check_series_reuse<toml::Reader<>>("samples = [" + list + "]\n");
+  check_series_reuse<yaml::Reader<>>("samples: [" + list + "]\n");
+  SampleSeries series;
+  *series.samples = numbers;
+  auto binary = [&]<class Reader, class Writer>() -> void {
+    std::string input;
+    check(!dump<Writer>(series, input), "series fixture construction failed");
+    check_series_reuse<Reader>(input);
+  };
+  binary.template operator()<msgpack::Reader<>, msgpack::Writer<>>();
+  binary.template operator()<cbor::Reader<>, cbor::Writer<>>();
+  binary.template operator()<bson::Reader<>, bson::Writer<>>();
+  binary.template operator()<flexbuffers::Reader<>, flexbuffers::Writer<>>();
+}
+
+struct MessageTable {
+  Field<"messages", types::Mapping<types::String, types::String>> messages;
+};
+
+template <class T>
+void check_flexbuffers_writes(std::string_view wire) {
+  using Writer = flexbuffers::Writer<>;
+  hosq::Document<T> doc;
+  doc.assign(wire);
+  check(!parse<json::Reader<>>(doc), "FlexBuffers source parse failed");
+  std::string expected;
+  check(!dump<Writer>(*doc, expected), "standalone FlexBuffers write failed");
+  std::string output;
+  check(!dump<Writer>(doc, output), "initial FlexBuffers write failed");
+  check(output == expected, "initial FlexBuffers bytes changed");
+
+  auto moved = std::move(doc);
+  auto repeat = [&]() -> void {
+    output.clear();
+    check(!dump<Writer>(moved, output), "repeated FlexBuffers write failed");
+    check(output == expected, "reused workspace changed FlexBuffers bytes");
+  };
+  check(count_allocations(repeat) == 0, "moved document lost its writer storage");
+  moved.reset();
+  moved.assign(wire);
+  check(!parse<json::Reader<>>(moved), "repeated source parse failed");
+  check(count_allocations(repeat) == 0, "document reset lost its writer storage");
+}
+
+void test_flexbuffers_writes() {
+  // Exceed both inline capacities and force a key sort.
+  std::string wire = R"({"messages":{)";
+  for (int i = 95; i >= 0; --i) {
+    if (i != 95) wire += ',';
+    wire += R"("label-)" + std::to_string(i) + R"(":"text")";
+  }
+  wire += "}}";
+  check_flexbuffers_writes<MessageTable>(wire);
+  check_flexbuffers_writes<Dom>(wire);
+}
+
+template <class Reader>
+void check_mapping_reuse(std::string_view wire) {
+  hosq::Document<MessageTable> doc;
+  auto read = [&]() -> void {
+    doc.reset();
+    doc.assign(wire);
+    check(!parse<Reader>(doc), "text mapping parse failed");
+    const auto& entries = doc->messages.entries();
+    check(entries.size() == 2 && entries.front().first == "a" && entries.back().second == "two",
+          "reused mapping lost entries");
+  };
+  read();
+  check(count_allocations(read) == 0, "reused text mapping allocated");
+}
+
+void test_mapping_reuse() {
+  check_mapping_reuse<json::Reader<>>(R"({"messages":{"a":"one","b":"two"}})");
+  check_mapping_reuse<toml::Reader<>>(R"(messages = { a = "one", b = "two" })");
+  check_mapping_reuse<yaml::Reader<>>("messages:\n  a: one\n  b: two\n");
+  MessageTable table;
+  table.messages->emplace_back("a", "one");
+  table.messages->emplace_back("b", "two");
+  auto binary = [&]<class Reader, class Writer>() -> void {
+    std::string input;
+    check(!dump<Writer>(table, input), "mapping fixture construction failed");
+    check_mapping_reuse<Reader>(input);
+  };
+  binary.template operator()<msgpack::Reader<>, msgpack::Writer<>>();
+  binary.template operator()<cbor::Reader<>, cbor::Writer<>>();
+  binary.template operator()<bson::Reader<>, bson::Writer<>>();
+  binary.template operator()<flexbuffers::Reader<>, flexbuffers::Writer<>>();
 }
 
 struct Leaf {
@@ -134,14 +279,13 @@ struct Branch {
   hosq::Field<"child", T> child;
 };
 
-// A dynamic reader may keep four frames inline. Reach the fifth frame
-// before taking the snapshot so the allocation control exercises growth.
+// Checkpoint both inside and beyond the dynamic reader's inline capacity.
 template <class R>
-void deep_checkpoint(std::string_view input) {
+void deep_checkpoint(std::string_view input, int levels) {
   R reader;
   typename R::state_type state;
   reader.reset(state, input);
-  for (int depth = 0; depth < 5; ++depth) {
+  for (int depth = 0; depth < levels; ++depth) {
     check(next_token(reader, state) && reader.current_token(state).type == TokenType::ObjectBegin,
           "deep object opening");
     check(next_token(reader, state), "deep key");
@@ -173,12 +317,17 @@ void exercise() {
             [&]() -> auto { error = hosq::detail::parse_value<R>(partial, truncated); }) == 0,
         "malformed input allocated");
   check(error.has_error() && error.path.empty(), "expected malformed-input error");
-  Branch<Branch<Branch<Document>>> tree;
+  using Five = Branch<Branch<Branch<Document>>>;
+  std::string common;
+  check(hosq::dump<Writer>(Five{}, common).is_ok(), "inline fixture construction");
+  check(count_allocations([&]() -> void { deep_checkpoint<Dynamic>(common, 5); }) == 0,
+        "common nesting allocated dynamic frames");
+  Branch<Branch<Branch<Branch<Five>>>> tree;
   std::string deep;
   check(hosq::dump<Writer>(tree, deep).is_ok(), "deep fixture construction");
-  check(count_allocations([&]() -> auto { deep_checkpoint<R>(deep); }) == 0,
+  check(count_allocations([&]() -> auto { deep_checkpoint<R>(deep, 9); }) == 0,
         "fixed deep checkpoint allocated");
-  check(count_allocations([&]() -> auto { deep_checkpoint<Dynamic>(deep); }) > 0,
+  check(count_allocations([&]() -> auto { deep_checkpoint<Dynamic>(deep, 9); }) > 0,
         "allocation counter did not see the dynamic frames");
 }
 
@@ -277,6 +426,50 @@ void test_json() {
   check(error.code == ErrorCode::depth_limit_exceeded, "JSON depth error");
 }
 
+void test_toml_dom_reuse() {
+  if constexpr (!hosq::detail::use_fast_paths) return;
+  hosq::Document<> doc;
+  auto read = [&](std::string_view input) -> void {
+    doc.assign(input);
+    check(!hosq::parse<toml::Reader<>>(doc), "TOML DOM read");
+    check(doc.view()["messages"]["key.0"] == "hello\nworld", "TOML DOM value");
+    doc.reset();
+  };
+  std::string entries = R"("key.0" = "hello\nworld")";
+  for (int i = 1; i < 64; ++i) entries += ", k" + std::to_string(i) + " = 1";
+  const auto medium = "messages = {" + entries + "}";
+  read(medium);
+  check(count_allocations([&]() -> void { read(medium); }) == 0, "TOML DOM key checks allocated");
+
+  for (int i = 64; i < 512; ++i) entries += ", k" + std::to_string(i) + " = 1";
+  const auto wide = "messages = {" + entries + "}";
+  read(wide);
+  check(count_allocations([&]() -> void {
+          read(medium);
+          read(wide);
+        }) == 0,
+        "TOML DOM lost key storage across reset");
+}
+
+void test_yaml_dom_reuse() {
+  if constexpr (!hosq::detail::use_fast_paths) return;
+  hosq::Document<> doc;
+  std::string input;
+  for (int i = 0; i < 300; ++i)
+    input += R"(- ["a\tb\\c", 42, "x\u263A", 'one ''two'' three four five six']
+)";
+  input += "- >-\n  folded words that exceed\n  the inline string capacity\n";
+  auto read = [&]() -> void {
+    doc.assign(std::string_view(input));
+    check(!hosq::parse<yaml::Reader<>>(doc), "YAML DOM read");
+    check(doc.view()[299][0] == "a\tb\\c", "YAML escape");
+    check(doc.view()[300] == "folded words that exceed the inline string capacity", "YAML fold");
+    doc.reset();
+  };
+  read();
+  check(count_allocations(read) == 0, "YAML DOM reuse allocated");
+}
+
 void test_special_cbor() {
   constexpr std::array<char, 8> indefinite{
       static_cast<char>(0xbf), static_cast<char>(0x65), 'c', 'h', 'i', 'l', 'd',
@@ -305,17 +498,23 @@ auto main() -> int {
   try {
     static_assert(sizeof(hosq::msgpack::Reader<>::PackedCountedFrame) == 8);
     static_assert(sizeof(hosq::cbor::Reader<>::PackedCountedFrame) == 8);
-    exercise<hosq::msgpack::Reader<8, hosq::FrameStorage::fixed>, hosq::msgpack::ZeroAllocReader<1>,
-             hosq::msgpack::Reader<8>, hosq::msgpack::Writer<>>();
-    exercise<hosq::cbor::ZeroAllocReader<8>, hosq::cbor::ZeroAllocReader<1>, hosq::cbor::Reader<8>,
+    exercise<hosq::msgpack::Reader<12, hosq::FrameStorage::fixed>, hosq::msgpack::ZeroAllocReader<1>,
+             hosq::msgpack::Reader<12>, hosq::msgpack::Writer<>>();
+    exercise<hosq::cbor::ZeroAllocReader<12>, hosq::cbor::ZeroAllocReader<1>, hosq::cbor::Reader<12>,
              hosq::cbor::Writer<>>();
-    exercise<hosq::bson::ZeroAllocReader<8>, hosq::bson::ZeroAllocReader<1>, hosq::bson::Reader<8>,
+    exercise<hosq::bson::ZeroAllocReader<12>, hosq::bson::ZeroAllocReader<1>, hosq::bson::Reader<12>,
              hosq::bson::Writer<>>();
-    exercise<hosq::flexbuffers::ZeroAllocReader<8>, hosq::flexbuffers::ZeroAllocReader<1>,
-             hosq::flexbuffers::Reader<8>, hosq::flexbuffers::Writer<>>();
+    exercise<hosq::flexbuffers::ZeroAllocReader<12>, hosq::flexbuffers::ZeroAllocReader<1>,
+             hosq::flexbuffers::Reader<12>, hosq::flexbuffers::Writer<>>();
     test_special_cbor();
     test_static_dom();
     test_json();
+    test_small_projection();
+    test_toml_dom_reuse();
+    test_yaml_dom_reuse();
+    test_series_reuse();
+    test_mapping_reuse();
+    test_flexbuffers_writes();
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << '\n';
     return 1;

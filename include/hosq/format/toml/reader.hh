@@ -2,15 +2,19 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -26,6 +30,7 @@
 #include "hosq/element.hh"
 #include "hosq/entry.hh"
 #include "hosq/error.hh"
+#include "hosq/format/detail/direct_text_schema.hh"
 #include "hosq/format/detail/option.hh"
 #include "hosq/format/toml/detail/inline_keys.hh"
 #include "hosq/format/toml/string_codec.hh"
@@ -277,9 +282,19 @@ class Reader : public ReaderBase<Reader<Config>> {
 
   // Constant schema keys compare decoded names. decode::string_view continues
   // to expose borrowed raw key/value bytes, consistent with the JSON API.
+  using indexed_member_reader = Reader;
+
   template <class Scan, class Deferred, StringLiteral... Keys, class... Fns>
   auto match_const_key(state_type& s, std::tuple<meta::Handler<Keys, Fns>...>& handlers, Scan&&,
-                       Deferred) const -> bool;
+                       Deferred) const -> bool {
+    return match_schema_key(s, handlers);
+  }
+
+  template <class Scan, class Deferred, class Fn, StringLiteral... Keys>
+  auto match_const_key(state_type& s, meta::detail::IndexedHandlers<Fn, Keys...>& handlers, Scan&&,
+                       Deferred) const -> bool {
+    return match_schema_key(s, handlers);
+  }
 
   // Initialize streaming for the supplied flat schema without decoding any
   // values.
@@ -308,17 +323,17 @@ class Reader : public ReaderBase<Reader<Config>> {
   auto prepare_flat_document(state_type& s, input_type in) const -> bool;
 
  private:
+  template <class Handlers>
+  auto match_schema_key(state_type& s, Handlers& handlers) const -> bool;
+
   static auto finish_flat_preflight(state_type& s, input_type in) -> bool;
 
-  static auto prepare_aot_document(state_type& s, input_type in) -> bool;
+  struct FlatKeys;
 
-  static auto preflight_flat_key(state_type& scan, auto& keys, std::size_t& count) -> bool;
-
+  template <bool Rows>
   static auto preflight_flat_array(state_type& scan) -> bool;
 
   static auto preflight_inline_row(state_type& scan) -> bool;
-
-  static auto prepare_inline_document(state_type& s, input_type in) -> bool;
 
  public:
   [[nodiscard]] auto stream_collection_pending(const state_type& s) const -> bool;
@@ -387,9 +402,9 @@ class Reader : public ReaderBase<Reader<Config>> {
   auto try_read_flat_plain_string(state_type& s, Store&& store) const -> bool;
 
  private:
-  static constexpr auto bare_stream_key_char(unsigned char c) -> bool;
-
   static auto flat_key(state_type& s) -> std::string_view;
+
+  static auto flat_assignment(state_type& s) -> std::string_view;
 
   static auto flat_header(state_type& s) -> std::string_view;
 
@@ -487,8 +502,6 @@ class Reader : public ReaderBase<Reader<Config>> {
   // ordinary grammar so acceptance and error precedence are unchanged.
   static auto plain_decimal(std::string_view text, std::int64_t& number) -> bool;
 
-  static constexpr auto scalar_delimiter(char ch) -> bool;
-
   static auto parse_leaf(state_type& s, std::size_t start, bool* verbatim = nullptr) -> bool;
 
   static auto parse_value(state_type& s, std::size_t depth) -> std::size_t;
@@ -580,90 +593,19 @@ struct DecodeDom<toml::Reader<N>> {
   auto operator()(DecodeContext<T, Reader, Phase>& ctx, std::size_t max_depth = 128) const -> Dom;
 
  private:
+  struct IndexedDom;
+
   static auto capture(Reader& reader, typename Reader::state_type& s, std::size_t max_depth) -> Dom;
 };
 
-// Opt in only constant unordered fields with exact built-in value pipelines.
-// In particular, cursor-observing callbacks never see the replay state.
+template <auto Depth>
+struct UnescapeString<toml::Reader<Depth>, Format::toml> {
+  template <class Context>
+  auto operator()(std::string input, const Context& ctx) const -> std::string;
+};
+
 template <class T>
-struct TomlFlatCollection : std::false_type {};
-
-template <auto Scan, auto Collect, auto Store>
-struct TomlFlatCollection<Pipeline<Scan, Collect, Store>> {
-  static constexpr bool preflight_table_arrays = true;
-
-  template <class C>
-  struct CollectInfo : std::false_type {};
-
-  template <auto P>
-  struct CollectInfo<decode::detail::CollectImpl<P>> {
-    using C = decode::detail::CollectImpl<P>;
-    using row = typename C::container_type::value_type;
-    static constexpr bool value = []() -> bool {
-      if constexpr (detail::AsNamedEntryTupleT<row>)
-        return std::same_as<typename C::pipeline_type,
-                            std::remove_cvref_t<decltype(scan::object | decode::to<row>)>>;
-      return false;
-    }();
-  };
-
-  using info = CollectInfo<std::remove_cvref_t<decltype(Collect)>>;
-  static constexpr bool value =
-      std::same_as<std::remove_cvref_t<decltype(Scan)>, scan::detail::ScanArray> &&
-      std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::AssignImpl> && info::value;
-};
-
-// Recognize an array of projected rows and leave the store to the field.
-template <auto Array, auto Store>
-struct TomlFlatCollection<Pipeline<Array, Store>> {
-  static constexpr bool preflight_table_arrays = false;
-
-  template <class>
-  struct TypedInfo : std::false_type {};
-
-  template <class E>
-  struct TypedInfo<decode::detail::TypedArrayImpl<E>> {
-    using row = typename E::storage_type;
-    static constexpr bool value = []() -> auto {
-      if constexpr (detail::ObjectSchemaT<row>)
-        return std::same_as<
-            typename E::decoder_type,
-            std::remove_cvref_t<decltype(scan::object | decode::to<row> | store::assign)>>;
-      else
-        return false;
-    }();
-  };
-
-  template <class E>
-  struct TypedInfo<decode::detail::SpanImpl<E>> : TypedInfo<decode::detail::TypedArrayImpl<E>> {};
-
-  using info = TypedInfo<std::remove_cvref_t<decltype(Array)>>;
-  static constexpr bool value =
-      info::value && std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>;
-};
-template <class Pipe>
-inline constexpr bool toml_flat_builtin =
-    detail::document_text<Pipe> || detail::DocumentArray<Pipe>::value ||
-    detail::IsOwnedTypedStringPipeline<Pipe>::value ||
-    detail::TypedNumArrayPipelineInfo<Pipe>::value || detail::TypedNumScalarPipeInfo<Pipe>::value ||
-    std::same_as<
-        Pipe, std::remove_cvref_t<decltype(scan::scalar | decode::typed_boolean | store::once)>> ||
-    std::same_as<Pipe, std::remove_cvref_t<decltype(scan::scalar | decode::detail::number<double> |
-                                                    store::assign)>>;
-
-template <class Pipe>
-struct TomlFlatOnce : std::false_type {};
-
-template <auto S, auto N>
-struct TomlFlatOnce<Pipeline<S, N, store::detail::OnceImpl{}>>
-    : std::bool_constant<
-          detail::TypedNumScalarPipeInfo<Pipeline<S, N, store::detail::AssignImpl{}>>::value> {};
-
-template <class Field, bool Root>
-consteval auto toml_flat_field() -> bool;
-
-template <class Field>
-consteval auto toml_flat_collection_field() -> bool;
+struct TomlFlatCollection;
 
 template <class T>
 consteval auto toml_flat_schema() -> bool;
@@ -714,21 +656,24 @@ static_assert(ReaderConcept<toml::Reader<>>);
 
 }  // namespace hosq
 
-namespace hosq::ext {
-
-template <auto Depth>
-struct UnescapeString<toml::Reader<Depth>, Format::toml> {
-  template <class Context>
-  auto operator()(std::string input, const Context& ctx) const -> std::string;
-};
-
-}  // namespace hosq::ext
-
 /*******************************************************************************
  * Implementation
  ******************************************************************************/
 
 namespace hosq::toml {
+
+namespace reader_impl {
+
+constexpr auto bare_key_char(unsigned char c) noexcept -> bool {
+  return ((c | 0x20U) - 'a' <= 'z' - 'a') || (c - 0U - '0' <= 9) || c == '_' || c == '-';
+}
+
+constexpr auto scalar_delimiter(char c) noexcept -> bool {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#' || c == ',' || c == ']' ||
+         c == '}';
+}
+
+}  // namespace reader_impl
 
 template <auto Config>
 auto Reader<Config>::current_token(const state_type& s) const -> const Token& {
@@ -884,22 +829,6 @@ auto DecodeStringView<toml::Reader<N>>::operator()(const ScalarView&, const Cont
 }  // namespace hosq::ext
 
 namespace hosq::toml {
-
-template <auto Config>
-inline auto Reader<Config>::preflight_flat_key(state_type& scan, auto& keys, std::size_t& count)
-    -> bool {
-  const auto key = flat_key(scan);
-  if (key.empty() || count == keys.size()) return false;
-  for (std::size_t i = 0; i < count; ++i) {
-    if (keys[i] == key) return false;
-  }
-  keys[count++] = key;
-  whitespace(scan, false);
-  if (!at(scan, '=')) return false;
-  ++scan.pos;
-  whitespace(scan, false);
-  return !scan.failure;
-}
 
 template <auto Config>
 inline void Reader<Config>::KeyPath::push_back(KeyPart part) {
@@ -1188,21 +1117,20 @@ inline auto Reader<Config>::read_semantic(const state_type& s, InstantValue& out
 }
 
 template <auto Config>
-template <class Scan, class Deferred, StringLiteral... Keys, class... Fns>
-auto Reader<Config>::match_const_key(state_type& s,
-                                     std::tuple<meta::Handler<Keys, Fns>...>& handlers, Scan&&,
-                                     Deferred) const -> bool {
-  using Metadata = meta::detail::KeyMetadata<Keys...>;
+template <class Handlers>
+auto Reader<Config>::match_schema_key(state_type& s, Handlers& handlers) const -> bool {
+  using Metadata = typename meta::detail::HandlerKeys<Handlers>::type;
   if (s.flat.active) {
     if (!s.flat.is_key || s.token.type != TokenType::Scalar) return false;
-    if (s.flat.stream_key_index < sizeof...(Keys) && s.token.offset == s.flat.stream_key_offset &&
-        s.token.length == s.flat.stream_key_length) {
+    if (s.flat.stream_key_index < Metadata::keys.size() &&
+        s.token.offset == s.flat.stream_key_offset && s.token.length == s.flat.stream_key_length) {
       const auto schema =
           s.flat.phase == FlatPhase::root_value ? s.stream_root_keys : s.stream_row_keys;
-      if (schema.size() == sizeof...(Keys) && schema.data() == Metadata::keys.data()) {
+      if (schema.size() == Metadata::keys.size() && schema.data() == Metadata::keys.data()) {
         meta::detail::NoCommit commit;
-        return meta::detail::invoke_index<Metadata>(s.flat.stream_key_index, handlers, commit,
-                                                    std::index_sequence_for<Fns...>{});
+        return meta::detail::invoke_index<Metadata>(
+            s.flat.stream_key_index, handlers, commit,
+            std::make_index_sequence<Metadata::keys.size()>{});
       }
     }
     return meta::match(s.input.substr(s.token.offset, s.token.length), handlers);
@@ -1241,12 +1169,8 @@ inline auto Reader<Config>::prepare_ordinary_stream(state_type& s, input_type in
   for (unsigned i = 0; i < 4; ++i) {
     whitespace(prefix, true);
     if (at(prefix, '[') && !flat_header(prefix).empty()) return false;
-    const auto key = flat_key(prefix);
+    const auto key = flat_assignment(prefix);
     if (key.empty() || key == collection_key) break;
-    whitespace(prefix, false);
-    if (!at(prefix, '=')) break;
-    ++prefix.pos;
-    whitespace(prefix, false);
     if (!flat_scalar<false>(prefix) || !line_end(prefix)) break;
   }
   return prepare_flat_inline_stream(s, input, root_keys, row_keys, collection_key, false);
@@ -1265,10 +1189,78 @@ auto Reader<Config>::prepare_ordinary_stream(state_type& s, input_type input,
   return true;
 }
 
+// The bounded key set applies to one table at a time. Root assignments
+// and the first array-of-tables header share the same namespace.
+template <auto Config>
+struct Reader<Config>::FlatKeys {
+  std::array<std::string_view, 16> names{};
+  std::size_t count = 0;
+
+  [[nodiscard]] auto contains(std::string_view key) const noexcept -> bool {
+    for (std::size_t i = 0; i < count; ++i)
+      if (names[i] == key) return true;
+    return false;
+  }
+
+  auto insert(std::string_view key) noexcept -> bool {
+    if (key.empty() || count == names.size() || contains(key)) return false;
+    names[count++] = key;
+    return true;
+  }
+};
+
 template <auto Config>
 inline auto Reader<Config>::prepare_flat_document(state_type& s, input_type in) const -> bool {
   if constexpr (MaxDepth < 3) return false;
-  return prepare_aot_document(s, in) || prepare_inline_document(s, in);
+  state_type scan;
+  scan.input = in;
+  FlatKeys keys;
+  std::string_view group;
+  std::size_t first_header = absent;
+  std::size_t inline_group = absent;
+  for (;;) {
+    whitespace(scan, true);
+    if (scan.failure) return false;
+    if (scan.pos == in.size()) break;
+    if (at(scan, '[')) {
+      if (inline_group != absent) return false;
+      const auto start = scan.pos;
+      const auto name = flat_header(scan);
+      if (name.empty()) return false;
+      if (group.empty()) {
+        if (keys.contains(name)) return false;
+        group = name;
+        first_header = start;
+      } else if (name != group) {
+        return false;
+      }
+      keys.count = 0;
+      continue;
+    }
+
+    if (!keys.insert(flat_assignment(scan))) return false;
+    if (at(scan, '[')) {
+      if (!group.empty() && MaxDepth < 4) return false;
+      const auto start = scan.pos++;
+      whitespace(scan, true);
+      if (at(scan, '{')) {
+        // Exactly one row group, either inline or declared with [[headers]].
+        if (!group.empty() || inline_group != absent) return false;
+        inline_group = start;
+        if (!preflight_flat_array<true>(scan)) return false;
+      } else if (!preflight_flat_array<false>(scan)) {
+        return false;
+      }
+    } else if (!flat_scalar<false>(scan)) {
+      return false;
+    }
+    if (!line_end(scan)) return false;
+  }
+  if (first_header == absent && inline_group == absent) return false;
+  if (!finish_flat_preflight(s, in)) return false;
+  s.flat.first_header = first_header;
+  s.flat.inline_group = inline_group;
+  return true;
 }
 
 template <auto Config>
@@ -1281,68 +1273,14 @@ inline auto Reader<Config>::finish_flat_preflight(state_type& s, input_type in) 
 }
 
 template <auto Config>
-inline auto Reader<Config>::prepare_aot_document(state_type& s, input_type in) -> bool {
-  state_type scan;
-  scan.input = in;
-  std::array<std::string_view, 16> keys{};
-  std::size_t count = 0;
-  std::string_view group{};
-  std::size_t first_header = 0;
-  for (;;) {
-    whitespace(scan, true);
-    if (scan.failure) return false;
-    if (scan.pos == in.size()) break;
-    if (at(scan, '[')) {
-      const auto start = scan.pos;
-      const auto name = flat_header(scan);
-      if (name.empty()) return false;
-      if (group.empty()) {
-        for (std::size_t i = 0; i < count; ++i)
-          if (keys[i] == name) return false;
-        group = name;
-        first_header = start;
-      } else if (name != group) {
-        return false;
-      }
-      count = 0;
-      continue;
-    }
-    const auto key = flat_key(scan);
-    if (key.empty() || count == keys.size()) return false;
-    for (std::size_t i = 0; i < count; ++i)
-      if (keys[i] == key) return false;
-    keys[count++] = key;
-    whitespace(scan, false);
-    if (!at(scan, '=')) return false;
-    ++scan.pos;
-    whitespace(scan, false);
-    if (at(scan, '[')) {
-      if (!group.empty() && MaxDepth < 4) return false;
-      ++scan.pos;
-      whitespace(scan, true);
-      while (!at(scan, ']')) {
-        if (!flat_scalar<false>(scan)) return false;
-        whitespace(scan, true);
-        if (at(scan, ']')) break;
-        if (!at(scan, ',')) return false;
-        ++scan.pos;
-        whitespace(scan, true);
-      }
-      ++scan.pos;
-    } else if (!flat_scalar<false>(scan)) {
-      return false;
-    }
-    if (!line_end(scan)) return false;
-  }
-  if (group.empty() || !finish_flat_preflight(s, in)) return false;
-  s.flat.first_header = first_header;
-  return true;
-}
-
-template <auto Config>
-inline auto Reader<Config>::preflight_flat_array(state_type& scan) -> bool {
+template <bool Rows>
+auto Reader<Config>::preflight_flat_array(state_type& scan) -> bool {
   while (!at(scan, ']')) {
-    if (!flat_scalar<false>(scan)) return false;
+    if constexpr (Rows) {
+      if (!preflight_inline_row(scan)) return false;
+    } else {
+      if (!flat_scalar<false>(scan)) return false;
+    }
     whitespace(scan, true);
     if (at(scan, ']')) break;
     if (!at(scan, ',')) return false;
@@ -1358,15 +1296,14 @@ inline auto Reader<Config>::preflight_inline_row(state_type& scan) -> bool {
   if (!at(scan, '{')) return false;
   ++scan.pos;
   whitespace(scan, false);
-  std::array<std::string_view, 16> keys{};
-  std::size_t count = 0;
+  FlatKeys keys;
   while (!at(scan, '}')) {
-    if (!preflight_flat_key(scan, keys, count)) return false;
+    if (!keys.insert(flat_assignment(scan))) return false;
     if (at(scan, '[')) {
       if constexpr (MaxDepth < 4) return false;
       ++scan.pos;
       whitespace(scan, true);
-      if (!preflight_flat_array(scan)) return false;
+      if (!preflight_flat_array<false>(scan)) return false;
     } else if (!flat_scalar<false>(scan)) {
       return false;
     }
@@ -1378,47 +1315,6 @@ inline auto Reader<Config>::preflight_inline_row(state_type& scan) -> bool {
     if (at(scan, '}')) return false;
   }
   ++scan.pos;
-  return true;
-}
-
-template <auto Config>
-inline auto Reader<Config>::prepare_inline_document(state_type& s, input_type in) -> bool {
-  state_type scan;
-  scan.input = in;
-  std::array<std::string_view, 16> keys{};
-  std::size_t count = 0;
-  std::size_t group = absent;
-  for (;;) {
-    whitespace(scan, true);
-    if (scan.failure) return false;
-    if (scan.pos == in.size()) break;
-    if (!preflight_flat_key(scan, keys, count)) return false;
-    if (at(scan, '[')) {
-      const auto start = scan.pos++;
-      whitespace(scan, true);
-      if (at(scan, '{')) {
-        if (group != absent) return false;
-        group = start;
-        while (!at(scan, ']')) {
-          if (!preflight_inline_row(scan)) return false;
-          whitespace(scan, true);
-          if (at(scan, ']')) break;
-          if (!at(scan, ',')) return false;
-          ++scan.pos;
-          whitespace(scan, true);
-        }
-        ++scan.pos;
-      } else if (!preflight_flat_array(scan)) {
-        return false;
-      }
-    } else if (!flat_scalar<false>(scan)) {
-      return false;
-    }
-    if (!line_end(scan)) return false;
-  }
-  if (group == absent || !finish_flat_preflight(s, in)) return false;
-  s.flat.inline_group = group;
-  s.flat.first_header = absent;
   return true;
 }
 
@@ -1485,8 +1381,8 @@ HOSQ_ALWAYS_INLINE auto Reader<Config>::try_parse_local_typed_integer(const char
   while (p < end && static_cast<unsigned>(*p - '0') <= 9 && p - digits < kLocalDigits) {
     number = number * 10 + *p++ - '0';
   }
-  if (p != digits && (p - digits == 1 || *digits != '0') && (p == end || scalar_delimiter(*p)))
-      [[likely]] {
+  if (p != digits && (p - digits == 1 || *digits != '0') &&
+      (p == end || reader_impl::scalar_delimiter(*p))) [[likely]] {
     if (negative) number = -number;
     if (!std::in_range<T>(number)) return false;
     out = static_cast<T>(number);
@@ -1617,7 +1513,7 @@ auto Reader<Config>::inline_key(state_type& s, InlineKey& out) -> bool {
   constexpr auto plain = []() -> auto {
     if (Key.view().empty()) return false;
     for (unsigned char c : Key.view())
-      if (!bare_stream_key_char(c)) return false;
+      if (!reader_impl::bare_key_char(c)) return false;
     return true;
   }();
   if constexpr (!plain) return false;
@@ -1761,21 +1657,27 @@ auto Reader<Config>::try_read_flat_plain_string(state_type& s, Store&& store) co
 }
 
 template <auto Config>
-constexpr auto Reader<Config>::bare_stream_key_char(unsigned char c) -> bool {
-  return ((c | 0x20U) - 'a' <= 'z' - 'a') || (c - 0U - '0' <= 9) || c == '_' || c == '-';
-}
-
-template <auto Config>
 inline auto Reader<Config>::flat_key(state_type& s) -> std::string_view {
   whitespace(s, false);
   const auto start = s.pos;
   while (s.pos < s.input.size()) {
-    if (!bare_stream_key_char(static_cast<unsigned char>(s.input[s.pos]))) break;
+    if (!reader_impl::bare_key_char(static_cast<unsigned char>(s.input[s.pos]))) break;
     ++s.pos;
   }
   s.token = {start, s.pos - start, TokenType::Scalar,
              static_cast<std::uint8_t>(detail::NativeContext::string)};
   return s.input.substr(start, s.pos - start);
+}
+
+template <auto Config>
+inline auto Reader<Config>::flat_assignment(state_type& s) -> std::string_view {
+  const auto key = flat_key(s);
+  if (key.empty()) return {};
+  whitespace(s, false);
+  if (!at(s, '=')) return {};
+  ++s.pos;
+  whitespace(s, false);
+  return key;
 }
 
 template <auto Config>
@@ -1810,7 +1712,8 @@ auto Reader<Config>::flat_decimal(std::string_view in, std::size_t& position, st
     if constexpr (Decode) value = value * 10 + in[p] - '0';
     ++p;
   }
-  if ((p < in.size() && !scalar_delimiter(in[p])) || (in[start] == '0' && p - start > 1))
+  if ((p < in.size() && !reader_impl::scalar_delimiter(in[p])) ||
+      (in[start] == '0' && p - start > 1))
     return false;
   position = p;
   if constexpr (Decode) out = negative ? -value : value;
@@ -1830,7 +1733,7 @@ inline auto Reader<Config>::stream_decimal(std::string_view in, std::size_t& pos
     ++p;
   }
   if (p == start || (p - start > 1 && in[start] == '0') ||
-      (p < in.size() && !scalar_delimiter(in[p])))
+      (p < in.size() && !reader_impl::scalar_delimiter(in[p])))
     return false;
   constexpr auto positive_limit =
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
@@ -1851,7 +1754,8 @@ inline auto Reader<Config>::plain_real(const char* first, const char* end, doubl
   if (mark == digits || mark == end || (*mark != '.' && *mark != 'e' && *mark != 'E')) return false;
   if (*first == '+') ++first;
   const auto result = fast_float::from_chars(first, end, number, fast_float::chars_format::json);
-  if (result.ec == std::errc{} && (result.ptr == end || scalar_delimiter(*result.ptr))) {
+  if (result.ec == std::errc{} &&
+      (result.ptr == end || reader_impl::scalar_delimiter(*result.ptr))) {
     next = result.ptr;
     return true;
   }
@@ -1986,7 +1890,7 @@ HOSQ_ALWAYS_INLINE auto Reader<Config>::flat_stream_assignment(state_type& s, st
           ? in[start++]
           : '\0';
   auto end = start;
-  while (end < in.size() && bare_stream_key_char(static_cast<unsigned char>(in[end]))) ++end;
+  while (end < in.size() && reader_impl::bare_key_char(static_cast<unsigned char>(in[end]))) ++end;
   if (end == start || (quote && (end == in.size() || in[end] != quote))) return false;
   pos = advance_horizontal(in, end + (quote != 0));
   if (pos == in.size() || in[pos] != '=') return false;
@@ -2030,13 +1934,8 @@ inline auto Reader<Config>::flat_next(state_type& s) -> bool {
       } else {
         if (s.flat.single_pass) {
           if (!flat_stream_assignment(s, s.pos, root)) return false;
-        } else {
-          const auto key = flat_key(s);
-          if (key.empty()) return false;
-          whitespace(s, false);
-          if (!at(s, '=')) return false;
-          ++s.pos;
-          whitespace(s, false);
+        } else if (flat_assignment(s).empty()) {
+          return false;
         }
         s.flat.phase = root ? FlatPhase::root_value : FlatPhase::row_value;
       }
@@ -2044,17 +1943,21 @@ inline auto Reader<Config>::flat_next(state_type& s) -> bool {
       return true;
     }
     case FlatPhase::root_value:
-    case FlatPhase::row_value: {
-      const auto next =
-          s.flat.phase == FlatPhase::root_value ? FlatPhase::root_key : FlatPhase::row_key;
+    case FlatPhase::row_value:
+    case FlatPhase::inline_value: {
+      const bool root = s.flat.phase == FlatPhase::root_value;
+      const bool member = s.flat.phase == FlatPhase::inline_value;
+      const auto next = member ? FlatPhase::inline_member
+                        : root ? FlatPhase::root_key
+                               : FlatPhase::row_key;
       if (at(s, '[')) {
-        if (s.pos == s.flat.inline_group || (s.flat.single_pass && s.flat.next_is_group))
+        if (root && (s.pos == s.flat.inline_group || (s.flat.single_pass && s.flat.next_is_group)))
           return emit(s.pos++, TokenType::ArrayBegin, FlatPhase::inline_first);
         s.flat.after_array = next;
         return emit(s.pos++, TokenType::ArrayBegin, FlatPhase::array_first);
       }
       s.flat.phase = next;
-      return flat_scalar(s) && line_end(s);
+      return flat_scalar(s) && (member || line_end(s));
     }
     case FlatPhase::group_value:
       return emit(s.pos, TokenType::ArrayBegin, FlatPhase::row_begin);
@@ -2066,16 +1969,27 @@ inline auto Reader<Config>::flat_next(state_type& s) -> bool {
       return emit(start, TokenType::ObjectBegin, FlatPhase::row_key);
     }
     case FlatPhase::inline_first:
-    case FlatPhase::inline_tail: {
+    case FlatPhase::inline_tail:
+    case FlatPhase::array_first:
+    case FlatPhase::array_tail: {
+      const auto phase = s.flat.phase;
+      const bool rows = phase == FlatPhase::inline_first || phase == FlatPhase::inline_tail;
+      const bool tail = phase == FlatPhase::inline_tail || phase == FlatPhase::array_tail;
       whitespace(s, true);
-      if (s.flat.phase == FlatPhase::inline_tail && !at(s, ']')) {
+      if (tail && !at(s, ']')) {
         if (!at(s, ',')) return false;
         ++s.pos;
         whitespace(s, true);
       }
       if (at(s, ']')) {
         const auto close = s.pos++;
-        return line_end(s) && emit(close, TokenType::ArrayEnd, FlatPhase::root_key);
+        const auto next = rows ? FlatPhase::root_key : s.flat.after_array;
+        return (next == FlatPhase::inline_member || line_end(s)) &&
+               emit(close, TokenType::ArrayEnd, next);
+      }
+      if (!rows) {
+        s.flat.phase = FlatPhase::array_tail;
+        return flat_scalar(s);
       }
       if (!at(s, '{')) return false;
       s.flat.seen_row = 0;
@@ -2083,61 +1997,27 @@ inline auto Reader<Config>::flat_next(state_type& s) -> bool {
     }
     case FlatPhase::inline_key:
     case FlatPhase::inline_member: {
-      if (s.flat.single_pass) {
-        const auto in = s.input;
-        auto pos = advance_horizontal(in, s.pos);
-        if (pos == in.size()) return false;
-        if (in[pos] == '}') {
-          s.pos = pos + 1;
-          return emit(pos, TokenType::ObjectEnd, FlatPhase::inline_tail);
-        }
-        if (s.flat.phase == FlatPhase::inline_member) {
-          if (in[pos] != ',') return false;
-          ++pos;
-        }
-        if (!flat_stream_assignment(s, pos, false)) return false;
-        s.flat.phase = FlatPhase::inline_value;
-        s.flat.is_key = true;
-        return true;
+      const auto in = s.input;
+      auto pos = advance_horizontal(in, s.pos);
+      if (pos == in.size()) return false;
+      if (in[pos] == '}') {
+        s.pos = pos + 1;
+        return emit(pos, TokenType::ObjectEnd, FlatPhase::inline_tail);
       }
-      whitespace(s, false);
-      if (at(s, '}')) return emit(s.pos++, TokenType::ObjectEnd, FlatPhase::inline_tail);
       if (s.flat.phase == FlatPhase::inline_member) {
-        if (!at(s, ',')) return false;
-        ++s.pos;
+        if (in[pos] != ',') return false;
+        ++pos;
       }
-      const auto key = flat_key(s);
-      if (key.empty()) return false;
-      whitespace(s, false);
-      if (!at(s, '=')) return false;
-      ++s.pos;
-      whitespace(s, false);
+      if (s.flat.single_pass) {
+        if (!flat_stream_assignment(s, pos, false)) return false;
+      } else {
+        s.pos = pos;
+        if (flat_assignment(s).empty()) return false;
+      }
       s.flat.phase = FlatPhase::inline_value;
       s.flat.is_key = true;
       return true;
     }
-    case FlatPhase::inline_value:
-      if (at(s, '[')) {
-        s.flat.after_array = FlatPhase::inline_member;
-        return emit(s.pos++, TokenType::ArrayBegin, FlatPhase::array_first);
-      }
-      s.flat.phase = FlatPhase::inline_member;
-      return flat_scalar(s);
-    case FlatPhase::array_first:
-    case FlatPhase::array_tail:
-      whitespace(s, true);
-      if (s.flat.phase == FlatPhase::array_tail && !at(s, ']')) {
-        if (!at(s, ',')) return false;
-        ++s.pos;
-        whitespace(s, true);
-      }
-      if (at(s, ']')) {
-        const auto close = s.pos++;
-        return (s.flat.after_array == FlatPhase::inline_member || line_end(s)) &&
-               emit(close, TokenType::ArrayEnd, s.flat.after_array);
-      }
-      s.flat.phase = FlatPhase::array_tail;
-      return flat_scalar(s);
     case FlatPhase::root_end:
       return emit(s.input.size(), TokenType::ObjectEnd, FlatPhase::done);
     case FlatPhase::done:
@@ -2473,13 +2353,9 @@ inline auto Reader<Config>::key_path(state_type& s, KeyPath& parts) -> bool {
       part.token = s.token;
     } else {
       const auto start = s.pos;
-      while (s.pos < s.input.size()) {
-        const char c = s.input[s.pos];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-              c == '_' || c == '-'))
-          break;
+      while (s.pos < s.input.size() &&
+             reader_impl::bare_key_char(static_cast<unsigned char>(s.input[s.pos])))
         ++s.pos;
-      }
       if (start == s.pos) return fail(s, ErrorCode::invalid_token, "invalid TOML key");
       part.token = {start, s.pos - start, TokenType::Scalar,
                     static_cast<std::uint8_t>(detail::NativeContext::string)};
@@ -2608,35 +2484,18 @@ inline auto Reader<Config>::plain_decimal(std::string_view text, std::int64_t& n
 }
 
 template <auto Config>
-constexpr auto Reader<Config>::scalar_delimiter(char ch) -> bool {
-  switch (ch) {
-    case ' ':
-    case '\t':
-    case '\r':
-    case '\n':
-    case ',':
-    case '#':
-    case ']':
-    case '}':
-      return true;
-    default:
-      return false;
-  }
-}
-
-template <auto Config>
 inline auto Reader<Config>::parse_leaf(state_type& s, std::size_t start, bool* verbatim) -> bool {
   using C = detail::NativeContext;
   if (at(s, '"') || at(s, '\'')) {
     if (!string(s, nullptr, false, verbatim)) return false;
   } else {
-    while (s.pos < s.input.size() && !scalar_delimiter(s.input[s.pos])) ++s.pos;
+    while (s.pos < s.input.size() && !reader_impl::scalar_delimiter(s.input[s.pos])) ++s.pos;
     auto raw = s.input.substr(start, s.pos - start);
     // RFC 3339 permits a single space between a full date and its time.
     if (raw.size() == 10 && raw[4] == '-' && raw[7] == '-' && at(s, ' ') &&
         s.input.size() - s.pos >= 9 && s.input[s.pos + 3] == ':') {
       ++s.pos;
-      while (s.pos < s.input.size() && !scalar_delimiter(s.input[s.pos])) ++s.pos;
+      while (s.pos < s.input.size() && !reader_impl::scalar_delimiter(s.input[s.pos])) ++s.pos;
       raw = s.input.substr(start, s.pos - start);
     }
     std::int64_t decimal = 0;
@@ -2866,6 +2725,83 @@ auto DecodeSemanticScalar<toml::Reader<N>>::try_read_typed_array(Reader& reader,
   return false;
 }
 
+// Opt in only constant unordered fields with exact built-in value pipelines.
+// In particular, cursor-observing callbacks never see the replay state.
+template <class T>
+struct TomlFlatCollection : std::false_type {};
+
+template <auto Scan, auto Collect, auto Store>
+struct TomlFlatCollection<Pipeline<Scan, Collect, Store>> {
+  static constexpr bool preflight_table_arrays = true;
+
+  template <class C>
+  struct CollectInfo : std::false_type {};
+
+  template <auto P>
+  struct CollectInfo<decode::detail::CollectImpl<P>> {
+    using C = decode::detail::CollectImpl<P>;
+    using row = typename C::container_type::value_type;
+    static constexpr bool value = []() -> bool {
+      if constexpr (detail::AsNamedEntryTupleT<row>)
+        return std::same_as<typename C::pipeline_type,
+                            std::remove_cvref_t<decltype(scan::object | decode::to<row>)>>;
+      return false;
+    }();
+  };
+
+  using info = CollectInfo<std::remove_cvref_t<decltype(Collect)>>;
+  static constexpr bool value =
+      std::same_as<std::remove_cvref_t<decltype(Scan)>, scan::detail::ScanArray> &&
+      std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::AssignImpl> && info::value;
+};
+
+// Recognize an array of projected rows and leave the store to the field.
+template <auto Array, auto Store>
+struct TomlFlatCollection<Pipeline<Array, Store>> {
+  static constexpr bool preflight_table_arrays = false;
+
+  template <class>
+  struct TypedInfo : std::false_type {};
+
+  template <class E>
+  struct TypedInfo<decode::detail::TypedArrayImpl<E>> {
+    using row = typename E::storage_type;
+    static constexpr bool value = []() -> auto {
+      if constexpr (detail::ObjectSchemaT<row>)
+        return std::same_as<
+            typename E::decoder_type,
+            std::remove_cvref_t<decltype(scan::object | decode::to<row> | store::assign)>>;
+      else
+        return false;
+    }();
+  };
+
+  template <class E>
+  struct TypedInfo<decode::detail::SpanImpl<E>> : TypedInfo<decode::detail::TypedArrayImpl<E>> {};
+
+  using info = TypedInfo<std::remove_cvref_t<decltype(Array)>>;
+  static constexpr bool value =
+      info::value && std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>;
+};
+
+template <class Pipe>
+inline constexpr bool toml_flat_builtin =
+    detail::document_text<Pipe> || detail::DocumentArray<Pipe>::value ||
+    detail::IsOwnedTypedStringPipeline<Pipe>::value ||
+    detail::TypedNumArrayPipelineInfo<Pipe>::value || detail::TypedNumScalarPipeInfo<Pipe>::value ||
+    std::same_as<
+        Pipe, std::remove_cvref_t<decltype(scan::scalar | decode::typed_boolean | store::once)>> ||
+    std::same_as<Pipe, std::remove_cvref_t<decltype(scan::scalar | decode::detail::number<double> |
+                                                    store::assign)>>;
+
+template <class Pipe>
+struct TomlFlatOnce : std::false_type {};
+
+template <auto S, auto N>
+struct TomlFlatOnce<Pipeline<S, N, store::detail::OnceImpl{}>>
+    : std::bool_constant<
+          detail::TypedNumScalarPipeInfo<Pipeline<S, N, store::detail::AssignImpl{}>>::value> {};
+
 template <class Field, bool Root>
 consteval auto toml_flat_field() -> bool {
   using E = std::remove_cvref_t<Field>;
@@ -2903,42 +2839,49 @@ consteval auto toml_flat_schema() -> bool {
   return false;
 }
 
+namespace toml_direct_detail {
+
+// Only a schema with a single table array fits the streaming cursor.
+// Its root and row key masks are independent and each has 64 bits.
+template <class Tuple>
+struct StreamFields;
+
+template <class... Field>
+struct StreamFields<std::tuple<Field...>> {
+  using keys = meta::detail::KeyMetadata<std::remove_cvref_t<Field>::key_literal...>;
+  static constexpr bool fits = sizeof...(Field) <= 64;
+  static constexpr std::array<bool, sizeof...(Field)> groups{toml_flat_collection_field<Field>()...};
+};
+
+}  // namespace toml_direct_detail
+
 template <auto N>
 template <class T>
   requires(toml_flat_schema<T>())
 auto EntryInput<toml::Reader<N>>::prepare_document(Reader& reader, typename Reader::state_type& s,
                                                    std::string_view in) const -> bool {
   using Fields = decltype(detail::as_tuple(std::declval<T&>()));
-  return [&]<class... Field>(std::tuple<Field...>*) -> bool {
-    constexpr auto group_count =
-        (std::size_t{0} + ... + std::size_t(toml_flat_collection_field<Field>()));
-    if constexpr (group_count == 1 && sizeof...(Field) <= 64) {
-      using RootKeys = meta::detail::KeyMetadata<std::remove_cvref_t<Field>::key_literal...>;
-      const auto try_one = [&]<class F>() -> bool {
-        if constexpr (toml_flat_collection_field<F>()) {
-          using E = std::remove_cvref_t<F>;
-          using P = typename E::value_type::decoder_type;
-          using Row = typename TomlFlatCollection<P>::info::row;
-          using RFields = decltype(detail::as_tuple(std::declval<Row&>()));
-          return [&]<class... RF>(std::tuple<RF...>*) -> bool {
-            if constexpr (sizeof...(RF) <= 64) {
-              using RowKeys = meta::detail::KeyMetadata<std::remove_cvref_t<RF>::key_literal...>;
-              if (reader.template prepare_ordinary_stream<RootKeys, RowKeys, true>(
-                      s, in, E::key_literal.view()))
-                return true;
-              if constexpr (TomlFlatCollection<P>::preflight_table_arrays)
-                return reader.prepare_flat_document(s, in);
-              return false;
-            }
-            return false;
-          }(static_cast<RFields*>(nullptr));
-        }
-        return false;
-      };
-      return (try_one.template operator()<Field>() || ...);
+  using Root = toml_direct_detail::StreamFields<Fields>;
+  constexpr auto& groups = Root::groups;
+  if constexpr (!Root::fits || std::count(groups.begin(), groups.end(), true) != 1) {
+    return false;
+  } else {
+    constexpr auto index = std::find(groups.begin(), groups.end(), true) - groups.begin();
+    using Field = std::remove_cvref_t<std::tuple_element_t<index, Fields>>;
+    using Collection = TomlFlatCollection<typename Field::value_type::decoder_type>;
+    using Row = typename Collection::info::row;
+    using RowFields =
+        toml_direct_detail::StreamFields<decltype(detail::as_tuple(std::declval<Row&>()))>;
+    if constexpr (RowFields::fits) {
+      using RootKeys = typename Root::keys;
+      using RowKeys = typename RowFields::keys;
+      if (reader.template prepare_ordinary_stream<RootKeys, RowKeys, true>(
+              s, in, Field::key_literal.view()))
+        return true;
+      if constexpr (Collection::preflight_table_arrays) return reader.prepare_flat_document(s, in);
     }
     return false;
-  }(static_cast<Fields*>(nullptr));
+  }
 }
 
 template <auto N>
@@ -3094,669 +3037,41 @@ auto DecodeDom<toml::Reader<N>>::operator()(DecodeContext<T, Reader, Phase>& ctx
   return capture(ctx.reader(), ctx.reader_state(), max_depth);
 }
 
-template <auto N>
-auto DecodeDom<toml::Reader<N>>::capture(Reader& reader, typename Reader::state_type& s,
-                                         std::size_t max_depth) -> Dom {
-  if (s.failure) return {};
-
-  auto fallback = [&]() -> Dom {
-    ::hosq::detail::DomData data;
-    ::hosq::detail::prepare_dom_capture(data, s);
-    std::string scratch;
-    if (!::hosq::detail::append_dom_value(data, reader, s, 0, max_depth, scratch)) return {};
-    return ::hosq::detail::DomInternalAccess::make(std::move(data));
-  };
-
-  if (s.dom_direct) {
-    const std::string_view in = s.input;
-    const std::size_t eff_max_depth = std::min(max_depth, Reader::options.max_depth);
-    auto try_direct = [&]() -> Dom {
-      if (eff_max_depth == 0) return {};
-      if (Reader::options.check_utf8 && ::hosq::detail::invalid_utf8_offset(in) != in.size())
-        return {};
-
-      ::hosq::detail::DomData data;
-      // Do not modify the source during tentative parsing. Escaped text
-      // needs an independent decoded arena for exact key comparisons.
-      ::hosq::detail::prepare_dom_capture(data, s,
-                                          s.document_storage && s.document_storage->destination() &&
-                                              in.find('\\') == std::string_view::npos);
-      if (in.size() >= 64) {
-        data.nodes.reserve(in.size() / 8 + 16);
-        if (data.wire.external.empty()) data.arena.reserve(in.size() / 2);
-      }
-
-      const char* p = in.data();
-      const char* const base = p;
-      const char* const end = p + in.size();
-
-      auto skip_hspace = [&]() noexcept -> auto {
-        while (p < end && (*p == ' ' || *p == '\t')) ++p;
-      };
-      auto skip_ws_and_comments = [&]() -> bool {
-        for (;;) {
-          while (p < end && (*p == ' ' || *p == '\t' || *p == '\n')) ++p;
-          if (p < end && *p == '\r') {
-            if (p + 1 >= end || p[1] != '\n') return false;
-            p += 2;
-            continue;
-          }
-          if (p < end && *p == '#') {
-            ++p;
-            while (p < end && *p != '\n') {
-              const auto c = static_cast<unsigned char>(*p);
-              if (c == '\r') {
-                if (p + 1 >= end || p[1] != '\n') return false;
-                break;
-              }
-              if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
-              ++p;
-            }
-            continue;
-          }
-          return true;
-        }
-      };
-      auto skip_line_end = [&]() -> bool {
-        skip_hspace();
-        if (p == end) return true;
-        if (*p == '#') {
-          ++p;
-          while (p < end && *p != '\n') {
-            const auto c = static_cast<unsigned char>(*p);
-            if (c == '\r') {
-              if (p + 1 >= end || p[1] != '\n') return false;
-              p += 2;
-              return true;
-            }
-            if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
-            ++p;
-          }
-          if (p < end) ++p;
-          return true;
-        }
-        if (*p == '\n') {
-          ++p;
-          return true;
-        }
-        if (*p == '\r') {
-          if (p + 1 >= end || p[1] != '\n') return false;
-          p += 2;
-          return true;
-        }
-        return false;
-      };
-      auto is_bare_key_char = [](unsigned char c) noexcept -> bool {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-               c == '_' || c == '-';
-      };
-
-      auto push_leaf = [&](DomKind kind, std::uint8_t aux, std::uint32_t count,
-                           std::uint64_t payload) -> auto {
-        const auto next = static_cast<std::uint32_t>(data.nodes.size() + 1);
-        data.nodes.push_back(::hosq::detail::DomNode::leaf(kind, aux, next, count, payload));
-      };
-
-      auto parse_basic_str = [&]() -> bool {
-        const std::size_t off = data.arena.size();
-        toml::string_codec::Cursor cur{.input = in, .pos = static_cast<std::size_t>(p - base)};
-        const bool direct = !data.wire.external.empty();
-        if (!toml::string_codec::try_basic_string(cur, direct ? nullptr : &data.arena)) return false;
-        p = base + cur.pos;
-        if (direct) {
-          if (!cur.verbatim) return false;
-          push_leaf(DomKind::String, 0, static_cast<std::uint32_t>(cur.token.length),
-                    cur.token.offset);
-          return true;
-        }
-        const std::size_t len = data.arena.size() - off;
-        push_leaf(DomKind::String, 0, static_cast<std::uint32_t>(len),
-                  static_cast<std::uint64_t>(off));
-        return true;
-      };
-
-      auto parse_key = [&]() -> bool {
-        if (p >= end) return false;
-        if (*p == '"') return parse_basic_str();
-        const char* start = p;
-        while (p < end && is_bare_key_char(static_cast<unsigned char>(*p))) ++p;
-        if (p == start) return false;
-        const auto len = static_cast<std::size_t>(p - start);
-        const auto off = ::hosq::detail::capture_slice(data, start, len);
-        push_leaf(DomKind::String, 0, static_cast<std::uint32_t>(len), off);
-        return true;
-      };
-
-      auto is_val_delim = [](char c) noexcept -> bool {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ']' || c == '}' ||
-               c == '#';
-      };
-
-      auto parse_number = [&]() -> bool {
-        const char* const start = p;
-        bool neg = false;
-        if (*p == '-' || *p == '+') {
-          neg = *p == '-';
-          if (++p == end) return false;
-        }
-        if (*p == 'i') {
-          if (end - p >= 3 && p[1] == 'n' && p[2] == 'f' && (p + 3 == end || is_val_delim(p[3]))) {
-            p += 3;
-            const double d = neg ? -std::numeric_limits<double>::infinity()
-                                 : std::numeric_limits<double>::infinity();
-            push_leaf(DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
-            return true;
-          }
-          return false;
-        }
-        if (*p == 'n') {
-          if (end - p >= 3 && p[1] == 'a' && p[2] == 'n' && (p + 3 == end || is_val_delim(p[3]))) {
-            p += 3;
-            const double d = std::numeric_limits<double>::quiet_NaN();
-            push_leaf(DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
-            return true;
-          }
-          return false;
-        }
-        if (*p == '0') {
-          ++p;
-          if (p == end || is_val_delim(*p)) {
-            push_leaf(DomKind::Int64, 0, 0, 0);
-            return true;
-          }
-          if (*p != '.' && *p != 'e' && *p != 'E') return false;
-        } else if (static_cast<unsigned char>(*p - '1') <= 8) {
-          std::uint64_t acc = static_cast<unsigned char>(*p++ - '0');
-          bool overflow = false;
-          while (p < end) {
-            const unsigned d = static_cast<unsigned char>(*p - '0');
-            if (d > 9) break;
-            if (acc > (std::numeric_limits<std::uint64_t>::max() - d) / 10)
-              overflow = true;
-            else
-              acc = acc * 10 + d;
-            ++p;
-          }
-          if (p == end || is_val_delim(*p)) {
-            if (overflow) return false;
-            if (neg) {
-              if (acc > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL)
-                return false;
-              push_leaf(DomKind::Int64, 0, 0, static_cast<std::uint64_t>(0ULL - acc));
-            } else {
-              if (acc > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-                return false;
-              push_leaf(DomKind::Int64, 0, 0, acc);
-            }
-            return true;
-          }
-          if (*p != '.' && *p != 'e' && *p != 'E') return false;
-        } else {
-          return false;
-        }
-        // Floating-point number.
-        const char* fstart = (*start == '+') ? start + 1 : start;
-        if (*p == '.') {
-          ++p;
-          if (p >= end || static_cast<unsigned char>(*p - '0') > 9) return false;
-          while (p < end && static_cast<unsigned char>(*p - '0') <= 9) ++p;
-        }
-        if (p < end && (*p == 'e' || *p == 'E')) {
-          ++p;
-          if (p < end && (*p == '+' || *p == '-')) ++p;
-          if (p >= end || static_cast<unsigned char>(*p - '0') > 9) return false;
-          while (p < end && static_cast<unsigned char>(*p - '0') <= 9) ++p;
-        }
-        if (p < end && !is_val_delim(*p)) return false;
-        double d{};
-        const auto res = ::hosq::detail::number_from_chars<double, true>(fstart, p, d);
-        if (res.ec != std::errc{} || res.ptr != p) return false;
-        push_leaf(DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
-        return true;
-      };
-
-      auto parse_value = [&](auto&& self, std::size_t depth) -> bool {
-        if (p >= end) return false;
-        const char c = *p;
-        if (c == '"') return parse_basic_str();
-        if (c == '[') {
-          if (depth >= eff_max_depth) [[unlikely]]
-            return false;
-          ++p;
-          const auto cidx = static_cast<std::uint32_t>(data.nodes.size());
-          data.nodes.push_back({.kind = DomKind::Array});
-          std::uint32_t count = 0;
-          std::uint32_t last = ::hosq::detail::kDomNullIdx;
-          if (!skip_ws_and_comments()) return false;
-          if (p < end && *p == ']') {
-            ++p;
-            data.nodes[cidx].count = 0;
-            data.nodes[cidx].set_children(::hosq::detail::kDomNullIdx, ::hosq::detail::kDomNullIdx);
-            data.nodes[cidx].next_sibling = cidx + 1;
-            return true;
-          }
-          for (;;) {
-            last = static_cast<std::uint32_t>(data.nodes.size());
-            if (!self(self, depth + 1)) return false;
-            ++count;
-            if (!skip_ws_and_comments()) return false;
-            if (p >= end) return false;
-            if (*p == ',') {
-              ++p;
-              if (!skip_ws_and_comments()) return false;
-              if (p < end && *p == ']') {
-                ++p;
-                break;
-              }
-              continue;
-            }
-            if (*p == ']') {
-              ++p;
-              break;
-            }
-            return false;
-          }
-          data.nodes[last].next_sibling = ::hosq::detail::kDomNullIdx;
-          data.nodes[cidx].count = count;
-          data.nodes[cidx].set_children(cidx + 1, last);
-          data.nodes[cidx].next_sibling = static_cast<std::uint32_t>(data.nodes.size());
-          return true;
-        }
-        if (c == '{') {
-          if (depth >= eff_max_depth) [[unlikely]]
-            return false;
-          ++p;
-          const auto cidx = static_cast<std::uint32_t>(data.nodes.size());
-          data.nodes.push_back({.kind = DomKind::Object});
-          std::uint32_t count = 0;
-          std::uint32_t last = ::hosq::detail::kDomNullIdx;
-          skip_hspace();
-          if (p < end && *p == '}') {
-            ++p;
-            data.nodes[cidx].count = 0;
-            data.nodes[cidx].set_children(::hosq::detail::kDomNullIdx, ::hosq::detail::kDomNullIdx);
-            data.nodes[cidx].next_sibling = cidx + 1;
-            return true;
-          }
-          ::hosq::detail::DomKeySet small_keys;
-          for (;;) {
-            const auto kidx = static_cast<std::uint32_t>(data.nodes.size());
-            if (!parse_key() || !small_keys.insert(data, kidx)) return false;
-            skip_hspace();
-            if (p >= end || *p != '=') return false;
-            ++p;
-            skip_hspace();
-            last = static_cast<std::uint32_t>(data.nodes.size());
-            if (!self(self, depth + 1)) return false;
-            ++count;
-            skip_hspace();
-            if (p >= end) return false;
-            if (*p == ',') {
-              ++p;
-              skip_hspace();
-              continue;
-            }
-            if (*p == '}') {
-              ++p;
-              break;
-            }
-            return false;
-          }
-          data.nodes[last].next_sibling = ::hosq::detail::kDomNullIdx;
-          data.nodes[cidx].count = count;
-          data.nodes[cidx].set_children(cidx + 1, last);
-          data.nodes[cidx].next_sibling = static_cast<std::uint32_t>(data.nodes.size());
-          return true;
-        }
-        if (c == 't') {
-          if (end - p >= 4 && std::memcmp(p, "true", 4) == 0 &&
-              (p + 4 == end || is_val_delim(p[4]))) {
-            p += 4;
-            push_leaf(DomKind::Bool, 1, 0, 0);
-            return true;
-          }
-          return false;
-        }
-        if (c == 'f') {
-          if (end - p >= 5 && std::memcmp(p, "false", 5) == 0 &&
-              (p + 5 == end || is_val_delim(p[5]))) {
-            p += 5;
-            push_leaf(DomKind::Bool, 0, 0, 0);
-            return true;
-          }
-          return false;
-        }
-        if (c == '-' || c == '+' || c == 'i' || c == 'n' ||
-            static_cast<unsigned char>(c - '0') <= 9) {
-          return parse_number();
-        }
-        return false;
-      };
-
-      const auto root_idx = static_cast<std::uint32_t>(data.nodes.size());
-      data.nodes.push_back({.kind = DomKind::Object});
-      std::uint32_t root_count = 0;
-      std::uint32_t root_last = ::hosq::detail::kDomNullIdx;
-      ::hosq::detail::DomKeySet root_keys;
-
-      for (;;) {
-        if (!skip_ws_and_comments()) return {};
-        if (p == end) break;
-        if (*p == '[') return {};  // Table header: fall back to full index.
-        const auto kidx = static_cast<std::uint32_t>(data.nodes.size());
-        if (!parse_key() || !root_keys.insert(data, kidx)) return {};
-        skip_hspace();
-        if (p >= end || *p != '=') return {};
-        ++p;
-        skip_hspace();
-        root_last = static_cast<std::uint32_t>(data.nodes.size());
-        if (!parse_value(parse_value, 1)) return {};
-        if (!skip_line_end()) return {};
-        ++root_count;
-      }
-
-      if (root_count == 0) {
-        data.nodes[root_idx].set_children(::hosq::detail::kDomNullIdx, ::hosq::detail::kDomNullIdx);
-      } else {
-        data.nodes[root_last].next_sibling = ::hosq::detail::kDomNullIdx;
-        data.nodes[root_idx].count = root_count;
-        data.nodes[root_idx].set_children(root_idx + 1, root_last);
-      }
-      data.nodes[0].next_sibling = ::hosq::detail::kDomNullIdx;
-      return ::hosq::detail::DomInternalAccess::make(std::move(data));
-    };
-
-    if (auto dom = try_direct(); !dom.empty()) {
-      s.dom_direct = false;
-      s.cursor = 0;
-      s.events.clear();
-      s.token = {in.size(), 0, TokenType::ObjectEnd, 0};
-      return dom;
-    }
-
-    // Fall back to full indexed TOML parser.
-    reader.reset(s, in);
-    if (s.failure) return {};
-    if (!reader.next_token(s)) return {};
-  }
-
-  const bool is_obj = s.token.type == TokenType::ObjectBegin;
-  const bool is_arr = s.token.type == TokenType::ArrayBegin;
-  if ((!is_obj && !is_arr) || s.flat.active || s.current == Reader::absent || max_depth == 0)
-    return fallback();
-
-  ::hosq::detail::DomData data;
-  ::hosq::detail::prepare_dom_capture(data, s);
-  if (s.nodes.size() >= 16) {
-    data.nodes.reserve(s.nodes.size() + 16);
-    data.arena.reserve(s.input.size() / 2);
-  }
-  std::string scratch;
-
-  auto push_leaf2 = [&](DomKind kind, std::uint8_t aux, std::uint32_t count,
-                        std::uint64_t payload) -> auto {
-    const auto next = static_cast<std::uint32_t>(data.nodes.size() + 1);
-    data.nodes.push_back(::hosq::detail::DomNode::leaf(kind, aux, next, count, payload));
-  };
-
-  auto convert = [&](auto&& self, std::size_t node_idx, std::size_t depth) -> bool {
-    const auto& node = s.nodes[node_idx];
-    if (node.token.type == TokenType::ObjectBegin || node.token.type == TokenType::ArrayBegin) {
-      if (depth >= max_depth) [[unlikely]]
-        return false;
-      const bool obj = node.token.type == TokenType::ObjectBegin;
-      const auto& cont = s.container(node_idx);
-      const auto cidx = static_cast<std::uint32_t>(data.nodes.size());
-      data.nodes.push_back({.kind = obj ? DomKind::Object : DomKind::Array});
-      std::uint32_t count = 0;
-      std::uint32_t last = ::hosq::detail::kDomNullIdx;
-      for (std::size_t child = cont.first_child; child != Reader::absent;
-           child = s.nodes[child].next_sibling) {
-        if (obj) {
-          const auto& mem = s.member_data(child);
-          const auto off = data.append_bytes(mem.key.data(), mem.key.size());
-          push_leaf2(DomKind::String, 0, static_cast<std::uint32_t>(mem.key.size()), off);
-          last = static_cast<std::uint32_t>(data.nodes.size());
-          if (!self(self, mem.value, depth + 1)) return false;
-        } else {
-          last = static_cast<std::uint32_t>(data.nodes.size());
-          if (!self(self, child, depth + 1)) return false;
-        }
-        ++count;
-      }
-      if (count == 0) {
-        data.nodes[cidx].set_children(::hosq::detail::kDomNullIdx, ::hosq::detail::kDomNullIdx);
-      } else {
-        data.nodes[last].next_sibling = ::hosq::detail::kDomNullIdx;
-        data.nodes[cidx].count = count;
-        data.nodes[cidx].set_children(cidx + 1, last);
-      }
-      data.nodes[cidx].next_sibling = static_cast<std::uint32_t>(data.nodes.size());
-      return true;
-    }
-
-    using C = ::hosq::detail::NativeContext;
-    switch (static_cast<C>(node.token.context)) {
-      case C::boolean:
-        push_leaf2(DomKind::Bool, static_cast<std::uint8_t>(std::get<bool>(node.scalar) ? 1 : 0), 0,
-                   0);
-        return true;
-      case C::number:
-        if (const auto* i = std::get_if<std::int64_t>(&node.scalar)) {
-          push_leaf2(DomKind::Int64, 0, 0, std::bit_cast<std::uint64_t>(*i));
-          return true;
-        }
-        if (const auto* d = std::get_if<double>(&node.scalar)) {
-          push_leaf2(DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(*d));
-          return true;
-        }
-        return false;
-      case C::string: {
-        if (node.verbatim_string) {
-          const auto sv = s.input.substr(node.token.offset, node.token.length);
-          const auto off = data.append_bytes(sv.data(), sv.size());
-          push_leaf2(DomKind::String, 0, static_cast<std::uint32_t>(sv.size()), off);
-          return true;
-        }
-        scratch.clear();
-        toml::string_codec::Cursor cursor{s.input, node.payload};
-        if (!toml::string_codec::try_basic_string(cursor, &scratch) &&
-            !toml::string_codec::parse(cursor, &scratch))
-          return false;
-        const auto off = data.append_bytes(scratch.data(), scratch.size());
-        push_leaf2(DomKind::String, 0, static_cast<std::uint32_t>(scratch.size()), off);
-        return true;
-      }
-      default:
-        return false;
-    }
-  };
-
-  if (!convert(convert, s.current, 0)) return fallback();
-  data.nodes[0].next_sibling = ::hosq::detail::kDomNullIdx;
-
-  // Advance event cursor past the matching container close event.
-  if (s.current == 0 && !s.events.empty() && s.events.back().type == TokenType::ObjectEnd) {
-    s.cursor = s.events.size();
-    s.current = 0;
-    s.token = {s.container(0).end, 0, TokenType::ObjectEnd, 0};
-  } else {
-    std::size_t depth = 1;
-    while (s.cursor < s.events.size() && depth > 0) {
-      const auto ev = s.events[s.cursor++];
-      if (ev.type == TokenType::ObjectBegin || ev.type == TokenType::ArrayBegin) {
-        ++depth;
-      } else if (ev.type == TokenType::ObjectEnd || ev.type == TokenType::ArrayEnd) {
-        --depth;
-        if (depth == 0) {
-          s.current = ev.node;
-          s.token = {s.container(ev.node).end, 0, ev.type, 0};
-        }
-      }
-    }
-  }
-
-  return ::hosq::detail::DomInternalAccess::make(std::move(data));
-}
-
 namespace toml_direct_detail {
 
-template <class T>
-struct IsDirectObject;
+using ::hosq::detail::DomData;
+using ::hosq::detail::kDomNullIdx;
+using ::hosq::detail::push_dom_leaf;
+using toml::reader_impl::bare_key_char;
+using toml::reader_impl::scalar_delimiter;
 
-template <class Pipe>
-struct IsDirectPipe;
+// The direct DOM and typed readers accept the same separators. DOM input
+// has already passed the configured UTF-8 check. Typed reads defer comments
+// containing non-ASCII bytes to the validating reader.
+template <bool CheckUtf8>
+struct Cursor {
+  const char* p;
+  const char* end;
 
-template <class E>
-struct IsDirectElem {
-  static consteval auto check() -> bool {
-    using U = std::remove_cvref_t<E>;
-    if constexpr (!::hosq::detail::ElemT<U>)
-      return false;
-    else
-      return IsDirectPipe<typename U::decoder_type>::value;
-  }
+  explicit Cursor(std::string_view in) noexcept : p(in.data()), end(p + in.size()) {}
 
-  static constexpr bool value = check();
-};
-
-template <class Step>
-struct DirectStepInfo : std::false_type {};
-
-template <class E>
-struct DirectStepInfo<decode::detail::TypedArrayImpl<E>>
-    : std::bool_constant<IsDirectElem<E>::value && !std::same_as<typename E::storage_type, bool>> {
-  using kind = decode::detail::TypedArrayImpl<E>;
-  using elem_type = E;
-};
-
-template <class E>
-struct DirectStepInfo<decode::detail::SpanImpl<E>>
-    : DirectStepInfo<decode::detail::TypedArrayImpl<E>> {
-  using kind = decode::detail::SpanImpl<E>;
-};
-
-template <class K, class V>
-struct DirectStepInfo<decode::detail::TypedMappingImpl<K, V>>
-    : std::bool_constant<(detail::document_text<typename K::decoder_type> &&
-                          detail::document_text<typename V::decoder_type>) ||
-                         (detail::IsOwnedTypedStringPipeline<typename K::decoder_type>::value &&
-                          detail::IsOwnedTypedStringPipeline<typename V::decoder_type>::value)> {
-  using kind = decode::detail::TypedMappingImpl<K, V>;
-};
-
-template <class E>
-struct DirectStepInfo<decode::detail::TypedOptionalImpl<E>>
-    : std::bool_constant<IsDirectElem<E>::value> {
-  using kind = decode::detail::TypedOptionalImpl<E>;
-  using elem_type = E;
-};
-
-template <class E>
-struct DirectStepInfo<decode::detail::TypedValueImpl<E>>
-    : std::bool_constant<IsDirectElem<E>::value> {
-  using kind = decode::detail::TypedValueImpl<E>;
-  using elem_type = E;
-};
-
-template <class Pipe>
-struct IsDirectContainerPipe : std::false_type {};
-
-template <auto Step, auto Store>
-  requires(std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::AssignImpl> ||
-           std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>)
-struct IsDirectContainerPipe<Pipeline<Step, Store>>
-    : DirectStepInfo<std::remove_cvref_t<decltype(Step)>> {};
-
-template <class Step>
-struct IsToObjectStep : std::false_type {};
-
-template <class Target>
-struct IsToObjectStep<decode::detail::ToImpl<Target>>
-    : std::bool_constant<IsDirectObject<Target>::value> {};
-
-template <class Pipe>
-struct IsDirectObjectPipe : std::false_type {};
-
-template <auto Scan, auto Dec, auto Store>
-  requires(std::same_as<std::remove_cvref_t<decltype(Scan)>, scan::detail::ScanObject> &&
-           (std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::AssignImpl> ||
-            std::same_as<std::remove_cvref_t<decltype(Store)>, store::detail::OnceImpl>))
-struct IsDirectObjectPipe<Pipeline<Scan, Dec, Store>>
-    : IsToObjectStep<std::remove_cvref_t<decltype(Dec)>> {};
-
-template <class Pipe>
-inline constexpr bool is_direct_bool_pipe =
-    std::same_as<
-        Pipe, std::remove_cvref_t<decltype(scan::scalar | decode::typed_boolean | store::assign)>> ||
-    std::same_as<Pipe,
-                 std::remove_cvref_t<decltype(scan::scalar | decode::typed_boolean | store::once)>>;
-
-template <class Pipe>
-struct IsDirectPipe {
-  static constexpr bool value =
-      detail::TypedNumScalarPipeInfo<Pipe, true>::value || detail::document_text<Pipe> ||
-      detail::IsOwnedTypedStringPipeline<Pipe>::value || is_direct_bool_pipe<Pipe> ||
-      IsDirectContainerPipe<Pipe>::value || IsDirectObjectPipe<Pipe>::value;
-};
-
-template <class Entry>
-consteval auto is_direct_entry() -> bool {
-  using E = std::remove_cvref_t<Entry>;
-  if constexpr (!::hosq::detail::ConstKeyEntryT<E>) {
-    return false;
-  } else {
-    if constexpr (requires { E::alias_literals; }) {
-      if constexpr (E::alias_literals.size() > 0) return false;
-    }
-    constexpr auto key = E::key_literal.view();
-    if constexpr (::hosq::detail::string_codec::copyable_prefix<false>(key) != key.size()) {
-      return false;
-    } else {
-      return IsDirectElem<typename E::value_type>::value;
-    }
-  }
-}
-
-template <class T>
-struct IsDirectObject {
-  static consteval auto check() -> bool {
-    using U = std::remove_cvref_t<T>;
-    if constexpr (!::hosq::detail::ObjectSchemaT<U>) {
-      return false;
-    } else {
-      using Tuple = decltype(::hosq::detail::as_tuple(std::declval<U&>()));
-      if constexpr (std::tuple_size_v<Tuple> == 0 || std::tuple_size_v<Tuple> > 64) {
-        return false;
-      } else {
-        return []<std::size_t... I>(std::index_sequence<I...>) -> bool {
-          return (is_direct_entry<std::tuple_element_t<I, Tuple>>() && ...);
-        }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
-      }
-    }
-  }
-
-  static constexpr bool value = check();
-};
-
-template <std::size_t MaxDepth, bool Flat>
-struct DirectParser {
-  ::hosq::detail::DocumentStorage* storage{};
-  const char* p{};
-  const char* end{};
-
-  static constexpr auto is_bare_key_char(unsigned char c) noexcept -> bool {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
-           c == '-';
-  }
-
-  static constexpr auto is_val_delim(char c) noexcept -> bool {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#' || c == ',' || c == ']' ||
-           c == '}';
+  HOSQ_ALWAYS_INLINE auto consume(char c) noexcept -> bool {
+    if (p == end || *p != c) return false;
+    ++p;
+    return true;
   }
 
   HOSQ_ALWAYS_INLINE void skip_hspace() noexcept {
     while (p < end && (*p == ' ' || *p == '\t')) ++p;
+  }
+
+  auto skip_comment() noexcept -> bool {
+    ++p;
+    while (p < end && *p != '\n' && *p != '\r') {
+      const auto b = static_cast<unsigned char>(*p++);
+      if ((b < 0x20 && b != '\t') || b == 0x7f || (CheckUtf8 && b >= 0x80)) return false;
+    }
+    return true;
   }
 
   auto skip_ws_and_comments() noexcept -> bool {
@@ -3765,14 +3080,10 @@ struct DirectParser {
       if (c == ' ' || c == '\t' || c == '\n') {
         ++p;
       } else if (c == '\r') {
-        if (p + 1 >= end || p[1] != '\n') return false;
-        p += 2;
-      } else if (c == '#') {
         ++p;
-        while (p < end && *p != '\n' && *p != '\r') {
-          const auto b = static_cast<unsigned char>(*p++);
-          if ((b < 0x20 && b != '\t') || b == 0x7f || b >= 0x80) return false;
-        }
+        if (!consume('\n')) return false;
+      } else if (c == '#') {
+        if (!skip_comment()) return false;
       } else {
         break;
       }
@@ -3782,75 +3093,596 @@ struct DirectParser {
 
   auto skip_line_end() noexcept -> bool {
     skip_hspace();
-    if (p < end && *p == '#') {
-      ++p;
-      while (p < end && *p != '\n' && *p != '\r') {
-        const auto b = static_cast<unsigned char>(*p++);
-        if ((b < 0x20 && b != '\t') || b == 0x7f || b >= 0x80) return false;
-      }
-    }
+    if (p < end && *p == '#' && !skip_comment()) return false;
     if (p == end) return true;
-    if (*p == '\r') {
-      if (p + 1 >= end || p[1] != '\n') return false;
-      p += 2;
-      return true;
-    }
-    if (*p == '\n') {
-      ++p;
-      return true;
-    }
-    return false;
+    consume('\r');
+    return consume('\n');
   }
 
-  // Scan a single-line plain basic string "..." without escapes.
-  HOSQ_ALWAYS_INLINE auto scan_plain_basic_string(std::string_view& out) noexcept -> bool {
-    if (p >= end || *p != '"') return false;
-    if (end - p >= 3 && p[1] == '"' && p[2] == '"') return false;  // multiline
-    ++p;
+  HOSQ_ALWAYS_INLINE auto scan_bare_key(std::string_view& out) noexcept -> bool {
     const char* const start = p;
-    const auto rem = static_cast<std::size_t>(end - p);
-    if (rem >= 16) {
-      p += ::hosq::detail::string_codec::find_plain_prefix_simd<true>(p, rem);
-      if (p < end && *p == '"') {
-        out = std::string_view(start, static_cast<std::size_t>(p - start));
-        ++p;
-        return true;
-      }
+    while (p < end && bare_key_char(static_cast<unsigned char>(*p))) ++p;
+    if (start == p) return false;
+    out = std::string_view(start, static_cast<std::size_t>(p - start));
+    return true;
+  }
+
+  ::hosq::detail::direct_text::PendingText* pending{};
+
+  void commit_text() const noexcept {
+    for (auto* item = pending; item; item = item->previous) {
+      auto* dst = item->body;
+      ::hosq::detail::string_codec::compact_short_escapes(dst, item->size);
     }
+  }
+
+  // Keep keys verbatim for comparison. Only values in the document's
+  // exclusive input can defer compaction. Other escapes use the full codec.
+  HOSQ_ALWAYS_INLINE auto scan_basic(std::string_view& out,
+                                     ::hosq::detail::DocumentStorage* storage = nullptr,
+                                     bool* escaped = nullptr) -> bool {
+    if (!consume('"')) return false;
+    const char* const body = p;
+    p = ::hosq::detail::string_codec::quoted_stop<CheckUtf8>(body, end);
+    if (!p) return false;
+    if (p < end && *p == '"') {
+      out = {body, static_cast<std::size_t>(p - body)};
+      ++p;
+      return true;
+    }
+    return scan_basic_tail(out, body, storage, escaped);
+  }
+
+  auto scan_basic_tail(std::string_view& out, const char* body,
+                       ::hosq::detail::DocumentStorage* storage, bool* escaped) -> bool {
+    const char* first = nullptr;
+    std::size_t escapes = 0;
     while (p < end) {
-      const auto c = static_cast<unsigned char>(*p);
-      if (c == '"') {
-        out = std::string_view(start, static_cast<std::size_t>(p - start));
+      if (*p == '"') {
+        if (first && escaped)
+          *escaped = true;
+        else if (first)
+          ::hosq::detail::direct_text::defer_text(pending, *storage, first,
+                                                  static_cast<std::size_t>(p - first) - escapes);
+        out = {body, static_cast<std::size_t>(p - body) - escapes};
         ++p;
         return true;
       }
-      if (c < 0x80) {
-        if ((c < 0x20 && c != '\t') || c == '\\' || c == 0x7f) return false;
-        ++p;
-      } else if (c >= 0xe1 && c <= 0xef && c != 0xed) {
-        if (end - p < 3) return false;
-        const auto b1 = static_cast<unsigned char>(p[1]);
-        const auto b2 = static_cast<unsigned char>(p[2]);
-        if (((b1 & 0xc0u) | ((b2 & 0xc0u) >> 2)) != 0xa0u) return false;
-        p += 3;
-      } else if (c >= 0xc2 && c <= 0xdf) {
-        if (end - p < 2 || (static_cast<unsigned char>(p[1]) & 0xc0u) != 0x80u) return false;
+      if (*p == '\\') {
+        if (!storage || end - p < 2 || !toml::string_codec::short_escape(p[1])) return false;
+        if (!first) first = p;
+        ++escapes;
         p += 2;
+      } else if (*p == '\t') {
+        ++p;
       } else {
         return false;
       }
+      p = ::hosq::detail::string_codec::quoted_stop<CheckUtf8>(p, end);
+      if (!p) return false;
     }
     return false;
   }
 
-  HOSQ_ALWAYS_INLINE auto scan_key(std::string_view& out) noexcept -> bool {
-    if (p >= end) return false;
-    if (*p == '"') return scan_plain_basic_string(out);
-    if (!is_bare_key_char(static_cast<unsigned char>(*p))) return false;
-    const char* const start = p++;
-    while (p < end && is_bare_key_char(static_cast<unsigned char>(*p))) ++p;
-    out = std::string_view(start, static_cast<std::size_t>(p - start));
+  HOSQ_ALWAYS_INLINE auto consume_equals() noexcept -> bool {
+    if (end - p >= 3 && std::memcmp(p, " = ", 3) == 0) {
+      p += 3;
+      if (p == end || (*p != ' ' && *p != '\t')) return true;
+      skip_hspace();
+      return true;
+    }
+    skip_hspace();
+    if (!consume('=')) return false;
+    skip_hspace();
     return true;
+  }
+
+  HOSQ_ALWAYS_INLINE auto parse_bool(bool& out) noexcept -> bool {
+    if (end - p >= 4 && std::memcmp(p, "true", 4) == 0 && (p + 4 == end || scalar_delimiter(p[4]))) {
+      out = true;
+      p += 4;
+      return true;
+    }
+    if (end - p >= 5 && std::memcmp(p, "false", 5) == 0 &&
+        (p + 5 == end || scalar_delimiter(p[5]))) {
+      out = false;
+      p += 5;
+      return true;
+    }
+    return false;
+  }
+
+  template <class Entry>
+  HOSQ_ALWAYS_INLINE auto parse_root_entries(Entry entry) -> bool {
+    for (;;) {
+      if (!skip_ws_and_comments()) return false;
+      if (p == end) return true;
+      if (*p == '[') return false;  // Table headers require the structural index.
+      if (!entry() || !skip_line_end()) return false;
+    }
+  }
+
+  // The caller handles empty collections before reserving any storage.
+  // Only arrays allow comments, line breaks and a trailing comma.
+  HOSQ_ALWAYS_INLINE auto array_separator(bool& done) noexcept -> bool {
+    // Most values end exactly at the separator. Only enter the trivia
+    // scanner when comments, line breaks or extra whitespace are possible.
+    if (p == end) return false;
+    if (*p != ',' && *p != ']' && !skip_ws_and_comments()) return false;
+    if (consume(']')) {
+      done = true;
+      return true;
+    }
+    if (!consume(',')) return false;
+    consume(' ');
+    if (p != end && (static_cast<unsigned char>(*p) <= ' ' || *p == '#') && !skip_ws_and_comments())
+      return false;
+    done = consume(']');
+    return true;
+  }
+
+  template <class Element>
+  HOSQ_ALWAYS_INLINE auto parse_array_elements(Element element) -> bool {
+    bool done = false;
+    while (!done) {
+      if (!element() || !array_separator(done)) return false;
+    }
+    return true;
+  }
+
+  template <class Entry>
+  HOSQ_ALWAYS_INLINE auto parse_inline_entries(Entry entry) -> bool {
+    for (;;) {
+      if (!entry()) return false;
+      if (p != end && *p != ',' && *p != '}') skip_hspace();
+      if (!consume(',')) return consume('}');
+      consume(' ');
+      if (p != end && (*p == ' ' || *p == '\t')) skip_hspace();
+    }
+  }
+};
+
+// Both TOML capture paths append in preorder. A table's first child is
+// its first key, while its last child is the value following the last key.
+// Keep indices across appends because the node buffer may grow.
+struct DomContainer {
+  std::uint32_t index;
+  std::uint32_t count = 0;
+  std::uint32_t last = kDomNullIdx;
+
+  DomContainer(DomData& data, DomKind kind) : index(static_cast<std::uint32_t>(data.nodes.size())) {
+    data.nodes.push_back({.kind = kind});
+  }
+
+  void begin_value(const DomData& data) noexcept {
+    last = static_cast<std::uint32_t>(data.nodes.size());
+    ++count;
+  }
+
+  void finish(DomData& data) const noexcept {
+    auto& node = data.nodes[index];
+    node.count = count;
+    node.set_children(count ? index + 1 : kDomNullIdx, last);
+    if (count) data.nodes[last].next_sibling = kDomNullIdx;
+    node.next_sibling = index ? static_cast<std::uint32_t>(data.nodes.size()) : kDomNullIdx;
+  }
+};
+
+struct DomParser : Cursor<false> {
+  std::string_view input;
+  std::size_t max_depth;
+  DomData data;
+  ::hosq::detail::DocumentStorage* storage{};
+
+  std::size_t first_escape = std::string_view::npos;
+
+  // The DOM already records the offset and decoded size. Mark each
+  // escaped value on its node until the whole table has been accepted.
+  void commit_strings() noexcept {
+    for (auto i = first_escape; i < data.nodes.size(); ++i) {
+      auto& node = data.nodes[i];
+      if (node.kind != DomKind::String || node.aux != ::hosq::detail::kDomDeferredString) continue;
+      auto* dst = data.wire.external.data() + node.offset();
+      ::hosq::detail::string_codec::compact_short_escapes(dst, node.count);
+      node.aux = 0;
+    }
+  }
+
+  DomParser(std::string_view in, std::size_t depth) : Cursor(in), input(in), max_depth(depth) {}
+
+  auto parse_basic_string(bool key = false) -> bool {
+    if (!data.wire.external.empty()) {
+      std::string_view text;
+      bool escaped = false;
+      if (!scan_basic(text, key ? nullptr : storage, &escaped)) return false;
+      if (escaped) first_escape = std::min<std::size_t>(first_escape, data.nodes.size());
+      const auto off = ::hosq::detail::capture_slice(data, text.data(), text.size());
+      push_dom_leaf(data, DomKind::String, escaped ? ::hosq::detail::kDomDeferredString : 0,
+                    static_cast<std::uint32_t>(text.size()), off);
+      return true;
+    }
+    const auto start = data.arena.size();
+    toml::string_codec::Cursor cur{.input = input,
+                                   .pos = static_cast<std::size_t>(p - input.data())};
+    if (!toml::string_codec::try_basic_string(cur, &data.arena)) return false;
+    p = input.data() + cur.pos;
+    push_dom_leaf(data, DomKind::String, 0, static_cast<std::uint32_t>(data.arena.size() - start),
+                  start);
+    return true;
+  }
+
+  auto parse_key() -> bool {
+    if (p < end && *p == '"') return parse_basic_string(true);
+    std::string_view key;
+    if (!scan_bare_key(key)) return false;
+    const auto off = ::hosq::detail::capture_slice(data, key.data(), key.size());
+    push_dom_leaf(data, DomKind::String, 0, static_cast<std::uint32_t>(key.size()), off);
+    return true;
+  }
+
+  auto parse_float_tail(const char* start) -> bool {
+    // std::from_chars accepts a bare decimal point. TOML requires a digit
+    // after it. Let conversion locate the end of the fraction and exponent.
+    if (*p == '.' && (end - p < 2 || static_cast<unsigned>(p[1] - '0') > 9)) return false;
+    double d{};
+    const auto res =
+        ::hosq::detail::number_from_chars<double, true>(start + (*start == '+'), end, d);
+    if (res.ec != std::errc{} || res.ptr <= p || (res.ptr < end && !scalar_delimiter(*res.ptr)))
+      return false;
+    p = res.ptr;
+    push_dom_leaf(data, DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
+    return true;
+  }
+
+  auto parse_special_float(bool negative) -> bool {
+    if (end - p < 3 || (end - p > 3 && !scalar_delimiter(p[3]))) return false;
+    double d{};
+    if (std::memcmp(p, "inf", 3) == 0)
+      d = negative ? -std::numeric_limits<double>::infinity()
+                   : std::numeric_limits<double>::infinity();
+    else if (std::memcmp(p, "nan", 3) == 0)
+      d = std::numeric_limits<double>::quiet_NaN();
+    else
+      return false;
+    p += 3;
+    push_dom_leaf(data, DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
+    return true;
+  }
+
+  auto parse_number() -> bool {
+    const char* const start = p;
+    const bool neg = *p == '-';
+    if (neg || *p == '+') ++p;
+    if (p == end) return false;
+    if (*p == 'i' || *p == 'n') return parse_special_float(neg);
+    if (static_cast<unsigned char>(*p - '0') > 9) return false;
+    const char* digits = p;
+    std::uint64_t acc = static_cast<unsigned char>(*p++ - '0');
+    if (acc != 0) {
+      while (p < end) {
+        const unsigned d = static_cast<unsigned char>(*p - '0');
+        if (d > 9) break;
+        acc = acc * 10 + d;
+        ++p;
+      }
+    }
+    // All 19-digit magnitudes fit in uint64_t. Longer runs may wrap, but
+    // only a float can use them and it reads the original token.
+    if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) return parse_float_tail(start);
+    if (p - digits > 19 || (p < end && !scalar_delimiter(*p))) return false;
+    constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    if (acc > limit + neg) return false;
+    push_dom_leaf(data, DomKind::Int64, 0, 0, neg ? 0ULL - acc : acc);
+    return true;
+  }
+
+  auto parse_array(std::size_t depth) -> bool {
+    ++p;
+    DomContainer array(data, DomKind::Array);
+    if (!skip_ws_and_comments()) return false;
+    auto element = [&]() -> bool {
+      array.begin_value(data);
+      return parse_value(depth + 1);
+    };
+    if (!consume(']') && !parse_array_elements(element)) return false;
+    array.finish(data);
+    return true;
+  }
+
+  // Keys in the direct reader are always strings. Before the table closes,
+  // each completed value links to the next key, skipping its whole subtree.
+  static constexpr std::uint32_t small_table = 8;
+
+  auto insert_small_key(std::uint64_t& seen, std::uint32_t first, std::uint32_t key) const -> bool {
+    const auto name = data.string_at(data.nodes[key]);
+    const unsigned tail = name.empty() ? 0u : static_cast<unsigned char>(name.back());
+    const auto bit = std::uint64_t{1} << ((name.size() * 13 + tail) & 63);
+    if (seen & bit) {
+      for (auto i = first; i < key; i = data.nodes[i + 1].next_sibling)
+        if (data.string_at(data.nodes[i]) == name) return false;
+    }
+    seen |= bit;
+    return true;
+  }
+
+  // Check wide tables once their final size is known. No parent scratch
+  // is live during a child check, even for deeply nested inline tables.
+  [[gnu::noinline]] auto distinct_wide_keys(const DomContainer& table) -> bool {
+    constexpr auto width = sizeof(std::uint32_t);
+    const auto count = static_cast<std::size_t>(table.count);
+    const auto slots = std::bit_ceil(count + count / 2);
+    auto check = [&](char* bytes) -> bool {
+      // Zero is empty since a key always follows its table. Use memcpy for
+      // unaligned indices and compare actual names on hash collisions.
+      for (auto key = table.index + 1; key != kDomNullIdx; key = data.nodes[key + 1].next_sibling) {
+        const auto name = data.string_at(data.nodes[key]);
+        auto slot = std::hash<std::string_view>{}(name) & (slots - 1);
+        for (;;) {
+          std::uint32_t previous = 0;
+          std::memcpy(&previous, bytes + slot * width, width);
+          if (!previous) break;
+          if (data.string_at(data.nodes[previous]) == name) return false;
+          slot = (slot + 1) & (slots - 1);
+        }
+        std::memcpy(bytes + slot * width, &key, width);
+      }
+      return true;
+    };
+    if (slots <= 128) {
+      std::array<char, 128 * width> local{};
+      return check(local.data());
+    }
+    // An owning capture may already have live text in the byte arena.
+    const auto start = data.arena.size();
+    if (slots > (data.arena.max_size() - start) / width) return false;
+    data.arena.resize(start + slots * width);
+    const bool distinct = check(data.arena.data() + start);
+    data.arena.resize(start);
+    return distinct;
+  }
+
+  auto parse_table(std::size_t depth) -> bool {
+    DomContainer table(data, DomKind::Object);
+    std::uint64_t seen = 0;
+    auto entry = [&]() -> bool {
+      const auto key = static_cast<std::uint32_t>(data.nodes.size());
+      if (!parse_key() || !consume_equals()) return false;
+      if (table.count < small_table && !insert_small_key(seen, table.index + 1, key)) return false;
+      table.begin_value(data);
+      return parse_value(depth + 1);
+    };
+    if (depth == 0) {
+      if (!parse_root_entries(entry)) return false;
+    } else {
+      ++p;
+      skip_hspace();
+      if (!consume('}') && !parse_inline_entries(entry)) return false;
+    }
+    table.finish(data);
+    return table.count <= small_table || distinct_wide_keys(table);
+  }
+
+  auto parse_value(std::size_t depth) -> bool {
+    if (p == end) return false;
+    switch (*p) {
+      case '"':
+        return parse_basic_string();
+      case '[':
+        return depth < max_depth && parse_array(depth);
+      case '{':
+        return depth < max_depth && parse_table(depth);
+      case 't':
+      case 'f': {
+        bool value{};
+        if (!parse_bool(value)) return false;
+        push_dom_leaf(data, DomKind::Bool, static_cast<std::uint8_t>(value), 0, 0);
+        return true;
+      }
+      default:
+        return parse_number();
+    }
+  }
+};
+
+template <class Reader>
+auto try_direct_dom(const typename Reader::state_type& s, std::size_t max_depth) -> Dom {
+  const auto in = s.input;
+  max_depth = std::min(max_depth, Reader::options.max_depth);
+  if (max_depth == 0) return {};
+  if (Reader::options.check_utf8 && ::hosq::detail::invalid_utf8_offset(in) != in.size()) return {};
+
+  DomParser parser(in, max_depth);
+  auto& data = parser.data;
+  parser.storage = s.document_storage;
+  const bool direct = parser.storage && parser.storage->input().data() == in.data() &&
+                      parser.storage->input().size() == in.size();
+  ::hosq::detail::prepare_dom_capture(data, s, direct);
+  // External input leaves the byte arena free for key checks. Carry its
+  // capacity across reset(), including intervening reads of smaller tables.
+  if (!data.wire.external.empty()) {
+    auto& previous = ::hosq::detail::DomInternalAccess::storage(*parser.storage->destination());
+    data.arena.swap(previous.arena);
+  }
+  if (in.size() >= 64) {
+    if (!data.nodes.capacity()) {
+      const bool sparse = in.size() >= 65536 && !std::memchr(in.data() + 512, ',', 512) &&
+                          !std::memchr(in.data() + 512, '=', 512);
+      data.nodes.reserve(sparse ? in.size() / 64 + 16
+                                : ::hosq::detail::direct_text::node_capacity<'='>(in));
+    }
+    if (data.wire.external.empty()) data.arena.reserve(in.size() / 2);
+  }
+  if (!parser.parse_table(0)) {
+    // Let the indexed reader reuse the unpublished slab on a syntax miss.
+    if (direct && parser.storage->destination()) {
+      data.nodes.clear();
+      auto& previous = ::hosq::detail::DomInternalAccess::storage(*parser.storage->destination());
+      previous.take_nodes(data);
+      previous.arena.swap(data.arena);
+    }
+    return {};
+  }
+  parser.commit_strings();
+  return ::hosq::detail::DomInternalAccess::make(std::move(data));
+}
+
+}  // namespace toml_direct_detail
+
+// A validated structural index already contains resolved tables and numbers.
+// Traverse it without moving the event cursor until the entire capture succeeds.
+template <auto N>
+struct DecodeDom<toml::Reader<N>>::IndexedDom {
+  using State = typename Reader::state_type;
+  std::size_t max_depth{};
+  ::hosq::detail::DomData data{};
+  std::string scratch{};
+
+  void append_string(std::string_view text) {
+    const auto off = data.append_bytes(text.data(), text.size());
+    ::hosq::detail::push_dom_leaf(data, DomKind::String, 0, static_cast<std::uint32_t>(text.size()),
+                                  off);
+  }
+
+  auto append_scalar(const State& s, const typename Reader::Node& node) -> bool {
+    using C = ::hosq::detail::NativeContext;
+    using ::hosq::detail::push_dom_leaf;
+    switch (static_cast<C>(node.token.context)) {
+      case C::boolean:
+        push_dom_leaf(data, DomKind::Bool, static_cast<std::uint8_t>(std::get<bool>(node.scalar)), 0,
+                      0);
+        return true;
+      case C::number:
+        if (const auto* i = std::get_if<std::int64_t>(&node.scalar)) {
+          push_dom_leaf(data, DomKind::Int64, 0, 0, std::bit_cast<std::uint64_t>(*i));
+          return true;
+        }
+        if (const auto* d = std::get_if<double>(&node.scalar)) {
+          push_dom_leaf(data, DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(*d));
+          return true;
+        }
+        return false;
+      case C::string: {
+        if (node.verbatim_string) {
+          append_string(s.input.substr(node.token.offset, node.token.length));
+          return true;
+        }
+        scratch.clear();
+        toml::string_codec::Cursor cursor{s.input, node.payload};
+        if (!toml::string_codec::try_basic_string(cursor, &scratch) &&
+            !toml::string_codec::parse(cursor, &scratch))
+          return false;
+        append_string(scratch);
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  auto append(const State& s, std::size_t index, std::size_t depth) -> bool {
+    const auto& node = s.nodes[index];
+    const bool object = node.token.type == TokenType::ObjectBegin;
+    if (!object && node.token.type != TokenType::ArrayBegin) return append_scalar(s, node);
+    if (depth >= max_depth) return false;
+
+    toml_direct_detail::DomContainer container(data, object ? DomKind::Object : DomKind::Array);
+    for (auto child = s.container(index).first_child; child != Reader::absent;
+         child = s.nodes[child].next_sibling) {
+      auto value = child;
+      if (object) {
+        const auto& member = s.member_data(child);
+        append_string(member.key);
+        value = member.value;
+      }
+      container.begin_value(data);
+      if (!append(s, value, depth + 1)) return false;
+    }
+    container.finish(data);
+    return true;
+  }
+
+  static void consume_container(State& s) {
+    // index_events records each container twice, with the same node on
+    // both events. Its only remaining occurrence is the matching close.
+    if (s.current == 0 && !s.events.empty()) s.cursor = s.events.size() - 1;
+    while (s.cursor < s.events.size()) {
+      const auto ev = s.events[s.cursor++];
+      if (ev.node != s.current) continue;
+      s.token = {s.container(s.current).end, 0, ev.type, 0};
+      return;
+    }
+  }
+
+  auto build(const State& s) -> Dom {
+    ::hosq::detail::prepare_dom_capture(data, s);
+    if (s.nodes.size() >= 16) {
+      data.nodes.reserve(s.nodes.size() + 16);
+      data.arena.reserve(s.input.size() / 2);
+    }
+    if (!append(s, s.current, 0)) return {};
+    return ::hosq::detail::DomInternalAccess::make(std::move(data));
+  }
+};
+
+template <auto N>
+auto DecodeDom<toml::Reader<N>>::capture(Reader& reader, typename Reader::state_type& s,
+                                         std::size_t max_depth) -> Dom {
+  if (s.failure) return {};
+
+  if (s.dom_direct) {
+    if (auto dom = toml_direct_detail::try_direct_dom<Reader>(s, max_depth); !dom.empty()) {
+      s.dom_direct = false;
+      s.cursor = 0;
+      s.events.clear();
+      s.token = {s.input.size(), 0, TokenType::ObjectEnd, 0};
+      return dom;
+    }
+    // The indexed reader owns diagnostics. Reset clears its state, so
+    // restore the document binding to reuse any donated node storage.
+    auto* storage = s.document_storage;
+    reader.reset(s, s.input);
+    s.document_storage = storage;
+    if (s.failure || !reader.next_token(s)) return {};
+  }
+
+  const bool container =
+      s.token.type == TokenType::ObjectBegin || s.token.type == TokenType::ArrayBegin;
+  if (container && !s.flat.active && s.current != Reader::absent && max_depth != 0) {
+    auto dom = IndexedDom{.max_depth = max_depth}.build(s);
+    if (!dom.empty()) {
+      IndexedDom::consume_container(s);
+      return dom;
+    }
+  }
+
+  ::hosq::detail::DomData data;
+  ::hosq::detail::prepare_dom_capture(data, s);
+  std::string scratch;
+  if (!::hosq::detail::append_dom_value(data, reader, s, 0, max_depth, scratch)) return {};
+  return ::hosq::detail::DomInternalAccess::make(std::move(data));
+}
+
+namespace toml_direct_detail {
+
+using ::hosq::detail::direct_text::is_direct_bool_pipe;
+using ::hosq::detail::direct_text::IsDirectContainerPipe;
+using ::hosq::detail::direct_text::IsDirectObject;
+
+template <std::size_t MaxDepth, bool Flat>
+struct DirectParser : Cursor<true> {
+  ::hosq::detail::DocumentStorage* storage;
+  ::hosq::detail::DocumentStorage* writable{};
+  ::hosq::detail::direct_text::SpanLists lists{};
+
+  DirectParser(std::string_view in, ::hosq::detail::DocumentStorage* doc)
+      : Cursor(in), storage(doc) {
+    if (doc && doc->input().data() == in.data() && doc->input().size() == in.size()) writable = doc;
+  }
+
+  HOSQ_ALWAYS_INLINE auto scan_assignment(std::string_view& key) -> bool {
+    if (p == end) return false;
+    if (!(*p == '"' ? scan_basic(key) : scan_bare_key(key))) return false;
+    return consume_equals();
   }
 
   template <std::integral T>
@@ -3871,7 +3703,7 @@ struct DirectParser {
     std::uint64_t acc = first;
     ++cur;
     if (first == 0) {
-      if (cur < end && !is_val_delim(*cur)) return false;
+      if (cur < end && !scalar_delimiter(*cur)) return false;
     } else {
       std::size_t digits = 1;
       while (cur < end) {
@@ -3882,7 +3714,7 @@ struct DirectParser {
         ++digits;
         ++cur;
       }
-      if (cur < end && !is_val_delim(*cur)) return false;
+      if (cur < end && !scalar_delimiter(*cur)) return false;
     }
     if constexpr (std::is_signed_v<T>) {
       if (neg) {
@@ -3930,27 +3762,13 @@ struct DirectParser {
     const auto res = ::hosq::detail::number_from_chars<double, true>(cur, end, d);
     if (res.ptr > cur && res.ptr[-1] == '.') return false;
 #endif
-    if (res.ec != std::errc{} || !std::isfinite(d) || (res.ptr < end && !is_val_delim(*res.ptr)))
+    if (res.ec != std::errc{} || !std::isfinite(d) || (res.ptr < end && !scalar_delimiter(*res.ptr)))
         [[unlikely]]
       return false;
     if (!decode::detail::lossless_float(d, out)) [[unlikely]]
       return false;
     p = res.ptr;
     return true;
-  }
-
-  HOSQ_ALWAYS_INLINE auto parse_bool(bool& out) noexcept -> bool {
-    if (end - p >= 4 && std::memcmp(p, "true", 4) == 0 && (p + 4 == end || is_val_delim(p[4]))) {
-      out = true;
-      p += 4;
-      return true;
-    }
-    if (end - p >= 5 && std::memcmp(p, "false", 5) == 0 && (p + 5 == end || is_val_delim(p[5]))) {
-      out = false;
-      p += 5;
-      return true;
-    }
-    return false;
   }
 
   template <class Pipe, class Storage>
@@ -3962,16 +3780,16 @@ struct DirectParser {
       else
         return parse_int(out);
     } else if constexpr (detail::document_text<Pipe>) {
-      return storage && scan_plain_basic_string(out);
+      return storage && scan_basic(out, writable);
     } else if constexpr (detail::IsOwnedTypedStringPipeline<Pipe>::value) {
       std::string_view sv;
-      if (!scan_plain_basic_string(sv)) return false;
+      if (!scan_basic(sv)) return false;
       out.assign(sv.data(), sv.size());
       return true;
     } else if constexpr (is_direct_bool_pipe<Pipe>) {
       return parse_bool(out);
     } else if constexpr (::hosq::detail::ObjectSchemaT<Storage>) {
-      return parse_inline_object(out, depth);
+      return parse_object<false>(out, depth);
     } else if constexpr (IsDirectContainerPipe<Pipe>::value) {
       using Info = IsDirectContainerPipe<Pipe>;
       using Kind = typename Info::kind;
@@ -3979,10 +3797,9 @@ struct DirectParser {
         return parse_array<typename Info::elem_type>(out, depth);
       } else if constexpr (::hosq::detail::is_specialization_v<Kind, decode::detail::SpanImpl>) {
         if (!storage) return false;
-        std::vector<typename Storage::value_type> values;
-        if (!parse_array<typename Info::elem_type>(values, depth)) return false;
-        out = storage->keep(std::move(values));
-        return true;
+        return lists.parse(*storage, out, [&](auto& values) HOSQ_ALWAYS_INLINE_ATTR -> bool {
+          return parse_array<typename Info::elem_type>(values, depth, &out);
+        });
       } else if constexpr (::hosq::detail::is_specialization_v<Kind,
                                                                decode::detail::TypedMappingImpl>) {
         return parse_string_mapping(out, depth);
@@ -4006,188 +3823,115 @@ struct DirectParser {
   }
 
   template <class Elem, class Vec>
-  auto parse_array(Vec& out, std::size_t depth) -> bool {
-    if (depth >= MaxDepth || p >= end || *p != '[') return false;
-    ++p;
-    if (!skip_ws_and_comments()) return false;
-    if (p < end && *p == ']') {
-      ++p;
+  auto parse_array(Vec& out, std::size_t depth,
+                   std::span<const typename Vec::value_type>* view = nullptr) -> bool {
+    if (depth >= MaxDepth || !consume('[')) return false;
+    if (p != end && (static_cast<unsigned char>(*p) <= ' ' || *p == '#') && !skip_ws_and_comments())
+      return false;
+    if (consume(']')) {
+      if (view) *view = {};
       return true;
     }
-    out.reserve(8);
+    using Item = typename Vec::value_type;
     using Pipe = typename Elem::decoder_type;
-    for (;;) {
-      auto& slot = out.emplace_back();
-      if (!parse_elem_storage<Pipe>(slot, depth + 1)) return false;
-      if (!skip_ws_and_comments()) return false;
-      if (p >= end) return false;
-      if (*p == ',') {
-        ++p;
-        if (!skip_ws_and_comments()) return false;
-        if (p < end && *p == ']') {
-          ++p;
-          return true;
+    const char* start = p;
+    if constexpr (::hosq::detail::direct_text::stage_children<Item>) {
+      if (view && (depth > 1 || std::same_as<Item, std::string_view>)) {
+        auto next = [&](Item& item, bool& done) -> bool {
+          return parse_elem_storage<Pipe>(item, depth + 1) && array_separator(done);
+        };
+        if (!::hosq::detail::direct_text::read_children(*storage, *view, out, next)) return false;
+        if (out.empty()) return true;
+      }
+    } else if constexpr (::hosq::detail::direct_text::small_view_element<Item>) {
+      // Short views need no independent allocation. If the array
+      // grows, transfer its prefix once and continue from the same cursor.
+      if (view) {
+        std::array<Item, std::is_arithmetic_v<Item> ? 8 : 4> prefix{};
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+          bool done = false;
+          if (!parse_elem_storage<Pipe>(prefix[i], depth + 1) || !array_separator(done))
+            return false;
+          if (done) {
+            auto* data = storage->slots<Item>(i + 1);
+            std::uninitialized_copy_n(prefix.data(), i + 1, data);
+            *view = {data, i + 1};
+            return true;
+          }
         }
-        continue;
+        if constexpr (std::is_arithmetic_v<Item>)
+          out.reserve(::hosq::detail::direct_text::numeric_capacity(start, p, end, prefix.size()));
+        else
+          out.reserve(2 * prefix.size());
+        out.insert(out.end(), prefix.begin(), prefix.end());
       }
-      if (*p == ']') {
-        ++p;
-        return true;
-      }
-      return false;
     }
+    out.reserve(8);
+    return parse_array_elements([&]() HOSQ_ALWAYS_INLINE_ATTR -> bool {
+      if constexpr (::hosq::detail::ObjectSchemaT<Item>) {
+        if (depth == 1 && out.size() == 8)
+          ::hosq::detail::direct_text::reserve_rows(out, start, p, end, 4 * 1024 * 1024);
+      }
+      return parse_elem_storage<Pipe>(out.emplace_back(), depth + 1);
+    });
   }
 
   template <class Text>
   auto parse_string_mapping(MappingValue<Text, Text>& out, std::size_t depth) -> bool {
-    if (depth >= MaxDepth || p >= end || *p != '{') return false;
-    ++p;
+    if (depth >= MaxDepth || !consume('{')) return false;
     skip_hspace();
-    if (p < end && *p == '}') {
-      ++p;
-      return true;
-    }
-    out.reserve(16);
-    for (;;) {
-      std::string_view ksv;
-      if (!scan_key(ksv)) return false;
-      skip_hspace();
-      if (p >= end || *p != '=') return false;
-      ++p;
-      skip_hspace();
-
-      std::string_view vsv;
-      if (!scan_plain_basic_string(vsv)) return false;
+    if (consume('}')) return true;
+    const auto remaining = static_cast<std::size_t>(end - p);
+    out.reserve(std::clamp<std::size_t>(remaining / 28, 8, 128));
+    auto entry = [&]() HOSQ_ALWAYS_INLINE_ATTR -> bool {
+      std::string_view key, value;
+      if (!scan_assignment(key) || !scan_basic(value)) return false;
       if constexpr (std::same_as<Text, std::string_view>)
         if (!storage) return false;
-      out.entries().emplace_back(ksv, vsv);
-
-      skip_hspace();
-      if (p >= end) return false;
-      if (*p == ',') {
-        ++p;
-        skip_hspace();
-        continue;
-      }
-      if (*p == '}') {
-        ++p;
-        return ::hosq::toml::fast_doc_detail::distinct_inline_keys(out);
-      }
-      return false;
-    }
+      out.entries().emplace_back(key, value);
+      return true;
+    };
+    return parse_inline_entries(entry) && ::hosq::toml::fast_doc_detail::distinct_inline_keys(out);
   }
 
-  template <class Obj>
-  auto parse_inline_object(Obj& obj, std::size_t depth) -> bool {
-    if (depth >= MaxDepth || p >= end || *p != '{') return false;
-    ++p;
-    skip_hspace();
-    auto tup = ::hosq::detail::as_tuple(obj);
-    constexpr std::size_t kCount = std::tuple_size_v<decltype(tup)>;
-    constexpr std::uint64_t required_mask =
-        [&]<std::size_t... I>(std::index_sequence<I...>) -> auto {
-      std::uint64_t m = 0;
-      ((m |= (::hosq::detail::IsOmitAbsentField<
-                  std::remove_cvref_t<std::tuple_element_t<I, decltype(tup)>>>::value
-                  ? std::uint64_t{0}
-                  : (std::uint64_t{1} << I))),
-       ...);
-      return m;
-    }(std::make_index_sequence<kCount>{});
-
+  template <bool Root, class Obj>
+  auto parse_object(Obj& obj, std::size_t depth) -> bool {
+    auto fields = ::hosq::detail::as_tuple(obj);
+    constexpr auto required = ::hosq::detail::direct_text::required_mask<decltype(fields)>();
     std::uint64_t seen = 0;
-    if (p < end && *p == '}') {
-      ++p;
-      return (seen & required_mask) == required_mask;
-    }
-    for (;;) {
-      std::string_view ksv;
-      if (!scan_key(ksv)) return false;
-      skip_hspace();
-      if (p >= end || *p != '=') return false;
-      ++p;
-      skip_hspace();
-
-      bool matched = false;
-      bool field_ok = false;
-      [&]<std::size_t... I>(std::index_sequence<I...>) -> auto {
-        auto try_one = [&]<std::size_t Idx>() -> bool {
-          auto& entry = std::get<Idx>(tup);
-          using Raw = std::remove_cvref_t<decltype(entry)>;
-          if (ksv != Raw::key_literal.view()) return false;
-          matched = true;
-          if ((seen & (std::uint64_t{1} << Idx)) != 0) return true;
-          seen |= (std::uint64_t{1} << Idx);
-          using ValElem = typename Raw::value_type;
-          field_ok = parse_elem_storage<typename ValElem::decoder_type>(*entry, depth + 1);
-          return true;
-        };
-        (void)(try_one.template operator()<I>() || ...);
-      }(std::make_index_sequence<kCount>{});
-      if (!matched || !field_ok) return false;
-
-      skip_hspace();
-      if (p >= end) return false;
-      if (*p == ',') {
-        ++p;
-        skip_hspace();
-        continue;
+    bool parsed = false;
+    auto make = [&]<std::size_t I>() -> auto {
+      using Field = std::remove_cvref_t<decltype(std::get<I>(fields))>;
+      return meta::make_handler<Field::key_literal>([&]() HOSQ_ALWAYS_INLINE_ATTR -> void {
+        constexpr auto bit = std::uint64_t{1} << I;
+        if ((seen & bit) || !consume_equals()) return;
+        seen |= bit;
+        parsed = parse_elem_storage<typename Field::value_type::decoder_type>(*std::get<I>(fields),
+                                                                              depth + 1);
+      });
+    };
+    auto handlers = [&]<std::size_t... I>(std::index_sequence<I...>) -> auto {
+      return std::tuple{make.template operator()<I>()...};
+    }(std::make_index_sequence<std::tuple_size_v<decltype(fields)>>{});
+    auto entry = [&]() HOSQ_ALWAYS_INLINE_ATTR -> bool {
+      parsed = false;
+      if (consume('"')) {
+        const std::string_view tail{p, static_cast<std::size_t>(end - p)};
+        return meta::match_terminated<'"'>(tail, handlers,
+                                           [&](std::size_t n) -> void { p += n + 1; }) &&
+               parsed;
       }
-      if (*p == '}') {
-        ++p;
-        return (seen & required_mask) == required_mask;
-      }
-      return false;
-    }
-  }
-
-  template <class Obj>
-  auto parse_root(Obj& obj) -> bool {
-    auto tup = ::hosq::detail::as_tuple(obj);
-    constexpr std::size_t kCount = std::tuple_size_v<decltype(tup)>;
-    constexpr std::uint64_t required_mask =
-        [&]<std::size_t... I>(std::index_sequence<I...>) -> auto {
-      std::uint64_t m = 0;
-      ((m |= (::hosq::detail::IsOmitAbsentField<
-                  std::remove_cvref_t<std::tuple_element_t<I, decltype(tup)>>>::value
-                  ? std::uint64_t{0}
-                  : (std::uint64_t{1} << I))),
-       ...);
-      return m;
-    }(std::make_index_sequence<kCount>{});
-
-    std::uint64_t seen = 0;
-    for (;;) {
-      if (!skip_ws_and_comments()) return false;
-      if (p == end) break;
-      if (*p == '[') return false;  // Table header: fall back to full parser.
-      std::string_view ksv;
-      if (!scan_key(ksv)) return false;
+      std::string_view key;
+      return scan_bare_key(key) && meta::match(key, handlers) && parsed;
+    };
+    if constexpr (Root) {
+      if (!parse_root_entries(entry)) return false;
+    } else {
+      if (depth >= MaxDepth || !consume('{')) return false;
       skip_hspace();
-      if (p >= end || *p != '=') return false;
-      ++p;
-      skip_hspace();
-
-      bool matched = false;
-      bool field_ok = false;
-      [&]<std::size_t... I>(std::index_sequence<I...>) -> auto {
-        auto try_one = [&]<std::size_t Idx>() -> bool {
-          auto& entry = std::get<Idx>(tup);
-          using Raw = std::remove_cvref_t<decltype(entry)>;
-          if (ksv != Raw::key_literal.view()) return false;
-          matched = true;
-          if ((seen & (std::uint64_t{1} << Idx)) != 0) return true;
-          seen |= (std::uint64_t{1} << Idx);
-          using ValElem = typename Raw::value_type;
-          field_ok = parse_elem_storage<typename ValElem::decoder_type>(*entry, 1);
-          return true;
-        };
-        (void)(try_one.template operator()<I>() || ...);
-      }(std::make_index_sequence<kCount>{});
-      if (!matched || !field_ok) return false;
-      if (!skip_line_end()) return false;
+      if (!consume('}') && !parse_inline_entries(entry)) return false;
     }
-    return (seen & required_mask) == required_mask;
+    return (seen & required) == required;
   }
 };
 
@@ -4206,10 +3950,14 @@ auto EntryInput<toml::Reader<N>>::try_decode_document(Reader&, typename Reader::
     if constexpr (flat) {
       if (!state.document_storage || Reader::options.max_depth < 4) return false;
     }
-    toml_direct_detail::DirectParser<Reader::options.max_depth, flat> parser{
-        state.document_storage, in.data(), in.data() + in.size()};
-    if (parser.parse_root(out)) return true;
+    using Parser = toml_direct_detail::DirectParser<Reader::options.max_depth, flat>;
+    Parser parser(in, state.document_storage);
+    if (parser.template parse_object<true>(out, 0)) {
+      parser.commit_text();
+      return true;
+    }
     out = T{};
+    if (state.document_storage) state.document_storage->discard_decoded();
     return false;
   }
 }

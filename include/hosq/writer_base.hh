@@ -123,6 +123,12 @@ void report_writer_error(W& writer, ErrorInfo error) {
     (void)writer.write({0, TokenType::Error, 0});
 }
 
+template <class W>
+auto encode_error(W& writer, ErrorCode code, std::string_view why) -> bool {
+  report_writer_error(writer, {code, writer.output().size(), why});
+  return false;
+}
+
 inline auto WriterErrorPath::diagnostic(ErrorInfo info) const -> Error {
   return {.code = info.code,
           .offset = info.offset,

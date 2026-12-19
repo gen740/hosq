@@ -214,6 +214,62 @@ TEST(GenericDom, CrossFormatRoundTripAcrossAllSevenFormats) {
   expect_cross_format_roundtrip<yaml::Writer<>, yaml::Reader<>>(root.value());
 }
 
+TEST(GenericDom, DirectOutputPreservesPrefixAcrossGrowthAndDepthFailure) {
+  Dom doc = Dom::object();
+  doc["text"] = std::string(4096, '\x01');
+  doc.ensure_object("nested")["id"] = 42;
+
+  auto check = [&]<class Writer>(bool success) -> void {
+    SCOPED_TRACE(::testing::PrintToString(WriterTraits<Writer>::format));
+    std::string actual = "prefix";
+    std::string expected = actual;
+    Writer direct(actual);
+    Writer reference(expected);
+    ASSERT_EQ(ext::EncodeDomDefault<Writer>{}(doc.view(), reference), success)
+        << reference.error().detail;
+    ASSERT_EQ(ext::EncodeDom<Writer>{}(doc.view(), direct), success);
+    if (success) {
+      (void)direct.write({0, TokenType::End, 0});
+      (void)reference.write({0, TokenType::End, 0});
+    }
+    EXPECT_EQ(actual, expected);
+    EXPECT_TRUE(actual.starts_with("prefix"));
+    EXPECT_EQ(direct.error().is_ok(), success);
+    EXPECT_EQ(direct.error().code, reference.error().code);
+    EXPECT_EQ(direct.error().offset, reference.error().offset);
+  };
+  check.template operator()<json::Writer<>>(true);
+  check.template operator()<json::Writer<1>>(false);
+  check.template operator()<cbor::Writer<>>(true);
+  check.template operator()<cbor::Writer<1>>(false);
+  check.template operator()<bson::Writer<>>(true);
+  check.template operator()<bson::Writer<1>>(false);
+  check.template operator()<toml::Writer<>>(true);
+  check.template operator()<toml::Writer<1>>(false);
+  check.template operator()<yaml::Writer<>>(true);
+  check.template operator()<yaml::Writer<1>>(false);
+}
+
+TEST(GenericDom, YamlUsesOneLineBreakAtEveryIndentationDepth) {
+  for (std::size_t levels : {1u, 15u, 16u, 17u}) {
+    SCOPED_TRACE(levels);
+    std::string wire;
+    std::string expected;
+    for (std::size_t i = 0; i < levels; ++i) {
+      wire += R"({"key":)";
+      expected += std::string(2 * i, ' ') + "key:\n";
+    }
+    wire += "[1,2.5,true]" + std::string(levels, '}');
+    for (auto value : {"1", "2.5", "true"})
+      expected += std::string(2 * levels, ' ') + "- " + value + "\n";
+    Dom doc;
+    ASSERT_FALSE(hosq::detail::parse_value<json::Reader<>>(doc, wire));
+    std::string actual;
+    ASSERT_FALSE(dump<yaml::Writer<>>(doc, actual));
+    EXPECT_EQ(actual, expected);
+  }
+}
+
 TEST(GenericDom, PreservesExtendedTypesAndBinary) {
   // MessagePack binary + instant + extension.
   {
@@ -1605,6 +1661,166 @@ TEST(GenericDom, MutableDomCloneSubtreeSelfAliasAndCompact) {
   EXPECT_EQ(dom, before_compact);
   EXPECT_EQ(dom["copy"]["name"].as<String>(), "changed");
   EXPECT_EQ(dom["other"].as<Int64>(), 1);
+}
+
+TEST(GenericDom, AssigningAnAncestorReadsItBeforeCreatingTheDestination) {
+  auto doc = Dom::object();
+  doc["id"] = 7;
+  doc["roles"].push_back("reader");
+  const Dom snapshot = doc;
+  ASSERT_TRUE(doc["history"]["prior"].try_set(doc.view()));
+  EXPECT_EQ(doc.view()["history"]["prior"], snapshot.view());
+  EXPECT_FALSE(doc.view()["history"]["prior"].contains("history"));
+  doc["history"]["prior"]["roles"][0] = "editor";
+  EXPECT_EQ(doc.view()["roles"][0], "reader");
+  EXPECT_EQ(doc.view()["history"]["prior"]["roles"][0], "editor");
+
+  // Replacing the root with a descendant must preserve its sibling links.
+  ASSERT_TRUE(doc.root().try_set(doc["history"]["prior"]));
+  doc.compact();
+  EXPECT_EQ(doc.size(), 2u);
+  EXPECT_EQ(doc.view()["id"], 7);
+  EXPECT_EQ(doc.view()["roles"][0], "editor");
+}
+
+TEST(GenericDom, CopyWithinOneArenaReusesBytesButKeepsIndependentNodes) {
+  auto doc = Dom::object();
+  doc["left"]["text"] = std::string(2048, 'a');
+  doc["left"]["nested"].push_back(42);
+  doc["right"] = nullptr;
+  doc["last"] = true;
+  using Access = detail::DomInternalAccess;
+  const auto initial_bytes = Access::arena(doc.view()).size();
+  const auto initial_nodes = Access::nodes(doc.view()).size();
+  ASSERT_TRUE(doc["right"].try_set(doc["left"]));
+  EXPECT_EQ(Access::arena(doc.view()).size(), initial_bytes);
+  EXPECT_EQ(Access::nodes(doc.view()).size(), initial_nodes + 5);
+  doc["left"]["text"] = "changed";
+  doc["right"]["nested"].push_back(43);
+  doc.compact();
+  EXPECT_EQ(doc.view()["left"]["text"], "changed");
+  EXPECT_EQ(doc.view()["right"]["text"], std::string(2048, 'a'));
+  EXPECT_EQ(doc.view()["left"]["nested"].size(), 1u);
+  EXPECT_EQ(doc.view()["right"]["nested"][1], 43);
+  EXPECT_EQ(doc.view()["last"], true);
+}
+
+TEST(GenericDom, CopyAndCompactDeepArraysUseNodeIndices) {
+  constexpr std::size_t depth = 16384;
+  Dom src = Dom::array();
+  // DomRef assignment writes through, so rebind the handle via an optional.
+  std::optional<DomRef> cursor{src.root()};
+  for (std::size_t i = 0; i < depth; ++i) cursor.emplace(cursor->emplace_array());
+  cursor->push_back(42);
+  src.push_back("discard");
+  ASSERT_TRUE(src.erase(1));
+  auto copy = src.view().clone();
+  src.reset();
+  copy.compact();
+  auto current = copy.view();
+  for (std::size_t i = 0; i < depth; ++i) current = current[0];
+  EXPECT_EQ(current[0], 42);
+}
+
+TEST(GenericDom, PendingPathsMayUseKeysAndValuesFromTheSameArena) {
+  auto doc = Dom::object();
+  doc["key"] = "prefix-role";
+  const auto original = doc.view()["key"].as<String>();
+  ASSERT_TRUE(original.has_value());
+  const auto key = original->substr(7);
+  const std::string path(4096, 'p');
+  ASSERT_TRUE(doc[path].ensure_array(key));
+  EXPECT_TRUE(doc.view()[path]["role"].is<Array>());
+
+  const auto restored = doc.view()["key"].as<String>();
+  ASSERT_TRUE(restored.has_value());
+  const auto part = restored->substr(0, 6);
+  const std::string other(8192, 'q');
+  ASSERT_TRUE(doc[other]["label"].try_set(part));
+  doc["key"] = "new";
+  doc.compact();
+  EXPECT_EQ(doc.view()[other]["label"], "prefix");
+  EXPECT_TRUE(doc.view()[path]["role"].is<Array>());
+}
+
+TEST(GenericDom, CopyingBorrowedEscapesToAnotherNodeSurvivesCompaction) {
+  std::string input = R"({"item":{"escaped":"a\nb\u0000c"},"copy":null})";
+  Dom doc;
+  ASSERT_FALSE(hosq::detail::parse_value<json::Reader<>>(doc, input.data(), input.size()));
+  ASSERT_TRUE(doc["copy"].try_set(doc["item"]));
+  const auto snapshot = doc.view()["copy"].clone();
+  doc.compact();
+  input.assign(input.size(), 'x');
+  EXPECT_EQ(doc.view()["copy"], snapshot.view());
+  EXPECT_EQ(doc.view()["item"]["escaped"], std::string_view("a\nb\0c", 5));
+  doc["copy"]["escaped"] = "changed";
+  EXPECT_EQ(doc.view()["item"]["escaped"], std::string_view("a\nb\0c", 5));
+}
+
+TEST(GenericDom, PendingArrayCapturesItsInputBeforeAddingParentKeys) {
+  auto doc = Dom::object();
+  doc["name"] = "Alice";
+  const Dom original = doc;
+  ASSERT_TRUE(doc["history"]["entries"].push_back(doc));
+  EXPECT_EQ(doc.view()["history"]["entries"][0], original.view());
+
+  const auto name = doc.view()["name"].as<String>();
+  ASSERT_TRUE(name.has_value());
+  const std::string path(4096, 'p');
+  ASSERT_TRUE(doc[path]["names"].push_back(*name));
+  EXPECT_EQ(doc.view()[path]["names"][0], "Alice");
+  doc.compact();
+  EXPECT_EQ(doc.view()["history"]["entries"][0], original.view());
+  EXPECT_EQ(doc.view()[path]["names"][0], "Alice");
+}
+
+TEST(GenericDom, SavedPathsResolveExistingParentsBeforeCopying) {
+  auto doc = Dom::object();
+  auto stale = doc["a"]["b"];
+  auto items = doc["group"]["items"];
+  doc["a"] = false;
+  doc["group"]["items"].push_back(1);
+  using Access = detail::DomInternalAccess;
+  const auto count = Access::nodes(doc.view()).size();
+  EXPECT_FALSE(stale.try_set(doc));
+  EXPECT_FALSE(stale.push_back(doc));
+  EXPECT_EQ(Access::nodes(doc.view()).size(), count);
+  ASSERT_TRUE(items.push_back(2));
+  EXPECT_EQ(doc.view()["group"]["items"].size(), 2u);
+  EXPECT_EQ(doc.view()["group"]["items"][1], 2);
+}
+
+TEST(GenericDom, EachReferenceToSharedBytesIsWrittenInFull) {
+  auto doc = Dom::array();
+  doc.push_back(std::string(4096, 'a'));
+  const auto text = doc.view()[0];
+  for (int i = 0; i < 8; ++i) doc.push_back(text);
+  expect_cross_format_roundtrip<json::Writer<>, json::Reader<>>(doc);
+  expect_cross_format_roundtrip<cbor::Writer<>, cbor::Reader<>>(doc);
+  expect_cross_format_roundtrip<msgpack::Writer<>, msgpack::Reader<>>(doc);
+
+  doc.push_back(BytesValue{.value = std::vector<std::byte>(4096, std::byte{0x5a})});
+  const auto bytes = doc.view()[9];
+  for (int i = 0; i < 8; ++i) doc.push_back(bytes);
+  expect_cross_format_roundtrip<msgpack::Writer<>, msgpack::Reader<>>(doc);
+  expect_cross_format_roundtrip<cbor::Writer<>, cbor::Reader<>>(doc);
+}
+
+TEST(GenericDom, FlexBuffersSharedStringsExpandInMessagePack) {
+  // Two one-byte backwards offsets point to the same 64-byte string.
+  const std::string text(64, 'x');
+  const auto wire =
+      std::string(1, '\x40') + text + std::string("\x00\x02\x42\x43\x14\x14\x04\x28\x01", 9);
+  Document<> source;
+  source.assign(wire);
+  ASSERT_FALSE(parse<flexbuffers::Reader<>>(source));
+  ASSERT_EQ(source->size(), 2u);
+  std::string encoded;
+  ASSERT_FALSE(dump<msgpack::Writer<>>(*source, encoded));
+  Dom decoded;
+  ASSERT_FALSE(detail::parse_value<msgpack::Reader<>>(decoded, encoded));
+  EXPECT_EQ(decoded.view()[0], text);
+  EXPECT_EQ(decoded.view()[1], text);
 }
 
 TEST(GenericDom, MutableDomUtf8ValidationAndInvalidOps) {

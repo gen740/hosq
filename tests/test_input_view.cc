@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -98,6 +99,58 @@ TEST(InputView, TerminalScanReturnsOrdinaryViewWithMatchingAnalysis) {
   EXPECT_EQ(bytes.data(), ctx.bytes.data());
   EXPECT_EQ(bytes.size(), 4u);
   EXPECT_EQ(ctx.materializations, 1u);
+}
+
+// The action is a constant object in the pipeline. Probing it as an
+// rvalue changes overload resolution and can reject a valid next step.
+struct QualifiedStep {
+  constexpr auto operator()(int value) const& -> int { return value + 1; }
+
+  constexpr auto operator()(int value) const&& -> long { return value - 1; }
+};
+
+struct TakeInt {
+  template <class T>
+    requires std::same_as<T, int>
+  constexpr auto operator()(T value) const -> int {
+    return value * 2;
+  }
+};
+
+TEST(PipelineDispatch, ProbesUseTheSameActionAsExecution) {
+  constexpr auto first = hosq::step<QualifiedStep>;
+  constexpr auto both = first | hosq::step<TakeInt>;
+  static_assert(std::same_as<decltype(first)::final_output_type<int, Context>, int>);
+  static_assert(decltype(both)::callable_with_const_context<Context, int>());
+  static_assert(decltype(both)::callable_with_mutable_context<Context, int>());
+  static_assert(!decltype(hosq::step<TakeInt>)::callable_with_const_context<Context, long>());
+  static_assert(both.invoke(20, Context{}) == 42);
+  Context ctx;
+  EXPECT_EQ(both.invoke(20, ctx), 42);
+}
+
+struct StoreOrReturn {
+  void operator()(int n, Context& ctx) const { ctx.output = n; }
+
+  auto operator()(int n) const -> int { return n; }
+};
+
+struct ReadOrDefault {
+  auto operator()(const Context& ctx) const -> unsigned { return ctx.output; }
+
+  auto operator()() const -> unsigned { return 0; }
+};
+
+TEST(PipelineDispatch, ContextOverloadsTakePriorityAcrossVoidSteps) {
+  constexpr auto store = hosq::step<StoreOrReturn>;
+  constexpr auto read = store | hosq::step<ReadOrDefault>;
+  static_assert(std::same_as<decltype(store)::final_output_type<int, Context>, void>);
+  static_assert(std::same_as<decltype(store)::final_output_type<int, const Context>, int>);
+  static_assert(!decltype(read)::callable_with_const_context<Context, int>());
+  static_assert(std::same_as<decltype(read)::final_output_type<int, Context>, unsigned>);
+  Context ctx;
+  EXPECT_EQ(read.invoke(42, ctx), 42u);
+  EXPECT_EQ(ctx.output, 42u);
 }
 
 }  // namespace

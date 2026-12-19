@@ -23,6 +23,21 @@ struct Person {
   Field<"name", types::String> name;
 };
 
+TEST(Document, EscapedStringsAcrossBufferBoundaries) {
+  for (auto n : {2043, 2044, 2048, 4095, 4096, 8193}) {
+    Document<Person> doc;
+    const std::string body(n, 'x');
+    doc.assign(R"({"name":"\n)" + body + R"("})");
+    ASSERT_FALSE(parse<R>(doc));
+    EXPECT_EQ(*doc->name, "\n" + body);
+    doc.assign(R"({"name":"\n)" + body + R"(\uD83D\uDE00\t"})");
+    ASSERT_FALSE(parse<R>(doc));
+    EXPECT_EQ(*doc->name, "\n" + body + "😀\t");
+    doc.assign(R"({"name":"\n)" + body + R"(\uD800"})");
+    EXPECT_TRUE(parse<R>(doc));
+  }
+}
+
 TEST(Document, FileAndStreamPrepareBeforeReaderSelection) {
   Document<> d;
   EXPECT_EQ(parse<R>(d).code, ErrorCode::invalid_state);

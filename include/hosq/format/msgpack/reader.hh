@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -27,9 +30,11 @@
 #include "hosq/entry.hh"
 #include "hosq/error.hh"
 #include "hosq/extended_value_types.hh"
+#include "hosq/format/detail/binary_dom.hh"
 #include "hosq/format/detail/dom_number_run.hh"
 #include "hosq/format/detail/option.hh"
 #include "hosq/frame_storage.hh"
+#include "hosq/mapping_value.hh"
 #include "hosq/meta_match.hh"
 #include "hosq/pipeline/decode.hh"
 #include "hosq/pipeline/detail/typed_pipeline_traits.hh"
@@ -211,6 +216,7 @@ template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf
 struct ReaderTraits<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>> {
   using direct_collect_reader = msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>;
   static constexpr bool check_dom_keys = CheckKeys;
+  static constexpr bool prefer_binary_utf8 = true;
   static constexpr Format format = Format::msgpack;
   static constexpr bool is_binary_format = true;
 };
@@ -291,6 +297,19 @@ template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf
 struct EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>> {
   using Reader = msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>;
   using State = typename Reader::state_type;
+
+  static auto mapping_size_hint(const State& s) noexcept -> std::size_t {
+    if (s.frames.empty() || s.pos > s.input.size()) return 0;
+    const auto items = s.frames.back().remaining();
+    return items <= s.input.size() - s.pos ? static_cast<std::size_t>(items / 2) : 0;
+  }
+
+  template <class T>
+  static auto try_read_array(State& s, std::span<T> out) -> bool;
+
+  static auto try_read_text_mapping(State& s,
+                                    MappingValue<std::string_view, std::string_view>& entries)
+      -> bool;
 
   template <bool Once, class Slot>
   static HOSQ_ALWAYS_INLINE auto read_owned_string(Slot& slot, const unsigned char*& p,
@@ -816,9 +835,57 @@ HOSQ_ALWAYS_INLINE auto read_string_span(const unsigned char*& p, const unsigned
   return false;
 }
 
+template <bool CheckUtf8>
+inline auto read_document_string(const unsigned char*& p, const unsigned char* end,
+                                 std::string_view& text) -> bool {
+  if (!read_string_span(p, end, text)) return false;
+  if (text.empty()) {
+    text = {};  // DocumentStorage::save normalizes empty views.
+    return true;
+  }
+  return !CheckUtf8 || ::hosq::detail::valid_binary_owned_utf8(text);
+}
+
+// Ordered decoding compares a short key and its canonical header in one
+// operation. A different encoding can still match in the unordered decoder.
+template <StringLiteral Key>
+HOSQ_ALWAYS_INLINE auto read_ordered_key(const unsigned char*& p, const unsigned char* end) noexcept
+    -> bool {
+  if constexpr (Key.size() <= 31) {
+    static constexpr auto wire = []() -> auto {
+      constexpr auto name = Key.view();
+      std::array<unsigned char, name.size() + 1> bytes{};
+      bytes[0] = static_cast<unsigned char>(0xa0 + name.size());
+      std::copy(name.begin(), name.end(), bytes.begin() + 1);
+      return bytes;
+    }();
+    if (std::cmp_less(end - p, wire.size()) || std::memcmp(p, wire.data(), wire.size()) != 0)
+      return false;
+    p += wire.size();
+    return true;
+  } else {
+    std::string_view key;
+    return read_string_span(p, end, key) && key == Key.view();
+  }
+}
+
+// The frame counts individual key and value slots. A partial read leaves
+// the first unread key and the remaining slot count together for fallback.
+template <class State>
+HOSQ_ALWAYS_INLINE auto finish_map(State& s, std::size_t offset, std::uint64_t remaining) -> bool {
+  s.pos = offset;
+  if (remaining != 0) {
+    s.frames.back().set_remaining(remaining);
+    return false;
+  }
+  s.frames.pop_back();
+  s.token = {offset, 0, TokenType::ObjectEnd, 0};
+  return true;
+}
+
 // When CheckBounds is false the caller must guarantee room for the full
 // nine-byte integer form. Tag and target range validation still apply.
-inline constexpr std::size_t kMaxIntegerWireSize = 1 + sizeof(std::uint64_t);
+inline constexpr std::size_t kMaxNumberWireSize = 1 + sizeof(std::uint64_t);
 
 template <class T, bool CheckBounds = true>
 HOSQ_ALWAYS_INLINE auto read_int_local(const unsigned char*& p, const unsigned char* end,
@@ -880,7 +947,7 @@ HOSQ_ALWAYS_INLINE auto read_int_local(const unsigned char*& p, const unsigned c
 template <class T>
 inline auto read_integer_vector(const unsigned char* p, const unsigned char* end,
                                 std::vector<T>& dst) noexcept -> const unsigned char* {
-  if (dst.size() <= static_cast<std::size_t>(end - p) / kMaxIntegerWireSize) {
+  if (dst.size() <= static_cast<std::size_t>(end - p) / kMaxNumberWireSize) {
     for (auto& v : dst)
       if (!read_int_local<T, false>(p, end, v)) return nullptr;
   } else {
@@ -914,7 +981,7 @@ inline auto read_double_vector(const unsigned char*& p, const unsigned char* end
                                std::vector<double>& out) noexcept -> bool {
   // Binary64 is the longest accepted representation (one marker + 8 bytes).
   // Only omit repeated bounds checks after proving the bound for every item.
-  if (out.size() <= static_cast<std::size_t>(end - p) / 9) {
+  if (out.size() <= static_cast<std::size_t>(end - p) / kMaxNumberWireSize) {
     for (auto& v : out)
       if (!read_double_local<false>(p, end, v)) return false;
   } else {
@@ -946,6 +1013,96 @@ inline auto read_fixed_array_items(const unsigned char* p, const unsigned char* 
   }
   return p;
 }
+
+// Limit eager initialization and speculative document storage from wire counts.
+inline constexpr std::size_t kEagerBytes = std::size_t{1024} * 1024;
+
+template <bool Floating, class T>
+HOSQ_ALWAYS_INLINE auto read_number_array(const unsigned char*& p, const unsigned char* end,
+                                          std::vector<T>& out) -> bool {
+  const auto* cur = p;
+  std::uint64_t len{};
+  if (!read_array_length(cur, end, len)) return false;
+  const auto count = static_cast<std::size_t>(len);
+  if (!count) {
+    out = std::vector<T>{};
+    p = cur;
+    return true;
+  }
+  // A fixarray has at most fifteen items. Validate in bounded stack storage
+  // before allocating the result and publishing the cursor.
+  if constexpr ((Floating && std::same_as<T, double>) ||
+                (!Floating && std::integral<T> && !std::same_as<T, bool>)) {
+    if ((*p >> 4) == 9) {
+      std::array<T, 15> items{};
+      const auto stop = items.data() + count;
+      if (count <= static_cast<std::size_t>(end - cur) / kMaxNumberWireSize)
+        cur = read_fixed_array_items<Floating, false>(cur, end, items.data(), stop);
+      else
+        cur = read_fixed_array_items<Floating, true>(cur, end, items.data(), stop);
+      if (!cur) return false;
+      out = std::vector<T>(items.data(), stop);
+      p = cur;
+      return true;
+    }
+  }
+
+  // Keep existing storage untouched until all elements have been accepted.
+  std::vector<T> values;
+  if (count > kEagerBytes / sizeof(T)) {
+    values.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      T v{};
+      if (!read_typed_array_element<Floating>(cur, end, v)) return false;
+      values.push_back(v);
+    }
+  } else if constexpr (!Floating &&
+                       (std::same_as<T, std::int32_t> || std::same_as<T, std::int64_t>)) {
+    // Only an untouched destination can be restored by discarding its allocation.
+    const bool direct = out.capacity() == 0 && out.data() == nullptr;
+    auto& target = direct ? out : values;
+    target.resize(count);
+    cur = read_integer_vector(cur, end, target);
+    if (!cur) {
+      if (direct) std::vector<T>{}.swap(out);
+      return false;
+    }
+    if (direct) {
+      p = cur;
+      return true;
+    }
+  } else {
+    values.resize(count);
+    if constexpr (Floating && std::same_as<T, double>) {
+      if (!read_double_vector(cur, end, values)) return false;
+    } else {
+      for (auto& item : values)
+        if (!read_typed_array_element<Floating>(cur, end, item)) return false;
+    }
+  }
+  out = std::move(values);
+  p = cur;
+  return true;
+}
+
+// Scalar map values whose complete wire width is known from the first byte.
+inline constexpr auto dom_scalar_tags = []() -> std::array<::hosq::detail::ScalarTag, 256> {
+  std::array<::hosq::detail::ScalarTag, 256> map{};
+  auto integer = [&](unsigned b, int n) -> void {
+    map[b] = {
+        .kind = DomKind::Int64, .aux = 0, .width = 1, .immediate = static_cast<std::int8_t>(n)};
+  };
+  for (unsigned i = 0; i < 128; ++i) integer(i, static_cast<int>(i));
+  for (unsigned i = 224; i < 256; ++i) integer(i, static_cast<int>(i) - 256);
+  map[0xc0] = {.kind = DomKind::Null, .aux = 0, .width = 1, .immediate = 0};
+  map[0xc2] = {.kind = DomKind::Bool, .aux = 0, .width = 1, .immediate = 0};
+  map[0xc3] = {.kind = DomKind::Bool, .aux = 1, .width = 1, .immediate = 0};
+  map[0xcb] = {.kind = DomKind::Double, .aux = 0, .width = 9, .immediate = 0};
+  map[0xcc] = {.kind = DomKind::Int64, .aux = 0, .width = 2, .immediate = 0};
+  map[0xcd] = {.kind = DomKind::Int64, .aux = 0, .width = 3, .immediate = 0};
+  map[0xce] = {.kind = DomKind::Int64, .aux = 0, .width = 5, .immediate = 0};
+  return map;
+}();
 
 }  // namespace hosq::msgpack::detail
 
@@ -1078,9 +1235,6 @@ inline auto Reader<MaxDepth, Storage, CheckKeys, CheckUtf8>::next_token_impl(sta
   auto container = [&](std::uint64_t n, bool map) -> auto {
     if (s.frames.size() >= MaxDepth)
       return fail(s, ErrorCode::depth_limit_exceeded, "MessagePack container depth");
-    if constexpr (Storage == FrameStorage::dynamic) {
-      if (s.frames.empty()) s.frames.reserve(MaxDepth < 4 ? MaxDepth : 4);
-    }
     s.frames.push_back(PackedCountedFrame::counted(map ? TokenType::ObjectEnd : TokenType::ArrayEnd,
                                                    map ? n * 2 : n));
     s.token = {start, s.pos - start, map ? TokenType::ObjectBegin : TokenType::ArrayBegin, 0};
@@ -1175,6 +1329,63 @@ inline auto Reader<MaxDepth, Storage, CheckKeys, CheckUtf8>::extension_token(
 
 namespace hosq::ext {
 
+template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
+auto EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
+    try_read_text_mapping(State& s, MappingValue<std::string_view, std::string_view>& entries)
+        -> bool {
+  if (!s.document_storage || s.frames.empty() || s.pos > s.input.size()) return false;
+  const auto input = s.document_storage->input();
+  if (input.data() != s.input.data() || input.size() < s.input.size()) return false;
+  const auto& frame = s.frames.back();
+  const auto slots = frame.remaining();
+  if (frame.end() != TokenType::ObjectEnd || slots % 2 || slots > s.input.size() - s.pos)
+    return false;
+  const auto* base = ::hosq::detail::byte_data(s.input.data());
+  const auto* p = base + s.pos;
+  const auto* end = base + s.input.size();
+  // Keep the cursor at ObjectBegin. The pipeline discards tentative pairs
+  // and replays the scalar decoders if either string fails validation.
+  for (std::size_t i = 0; i < slots; i += 2) {
+    std::string_view key, text;
+    if (!msgpack::detail::read_document_string<CheckUtf8>(p, end, key) ||
+        !msgpack::detail::read_document_string<CheckUtf8>(p, end, text))
+      return false;
+    entries.emplace_back(key, text);
+  }
+  return msgpack::detail::finish_map(s, static_cast<std::size_t>(p - base), 0);
+}
+
+template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
+template <class T>
+auto EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::try_read_array(
+    State& s, std::span<T> out) -> bool {
+  if (s.frames.empty() || s.pos > s.input.size()) return false;
+  const auto& frame = s.frames.back();
+  if (frame.end() != TokenType::ArrayEnd || frame.remaining() != out.size()) return false;
+  const auto* base = ::hosq::detail::byte_data(s.input.data());
+  const auto* p = base + s.pos;
+  const auto* end = base + s.input.size();
+  if constexpr (std::same_as<T, std::string_view>) {
+    if (!s.document_storage) return false;
+    const auto input = s.document_storage->input();
+    if (input.data() != s.input.data() || input.size() < s.input.size()) return false;
+    for (auto& text : out)
+      if (!msgpack::detail::read_document_string<CheckUtf8>(p, end, text)) return false;
+  } else {
+    constexpr bool floating = std::floating_point<T>;
+    auto* last = out.data() + out.size();
+    if (out.size() <= static_cast<std::size_t>(end - p) / msgpack::detail::kMaxNumberWireSize)
+      p = msgpack::detail::read_fixed_array_items<floating, false>(p, end, out.data(), last);
+    else
+      p = msgpack::detail::read_fixed_array_items<floating, true>(p, end, out.data(), last);
+    if (!p) return false;
+  }
+  s.pos = static_cast<std::size_t>(p - base);
+  s.frames.pop_back();
+  s.token = {s.pos, 0, TokenType::ArrayEnd, 0};
+  return true;
+}
+
 template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8, class Element>
 inline auto DecodeArraySizeHint<
     msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>,
@@ -1188,8 +1399,10 @@ inline auto DecodeArraySizeHint<
   // Each element requires at least a marker byte. Keep eager reservation
   // bounded even if a hostile header advertises a plausible count.
   if (frame.end() != TokenType::ArrayEnd || frame.count() > s.input.size() - s.pos) return 0;
-  constexpr std::size_t byte_limit = std::size_t{1024} * 1024;
-  constexpr auto max_count = byte_limit / sizeof(Element);
+  const auto limit = s.document_storage && s.input.size() >= msgpack::detail::kEagerBytes
+                         ? std::min<std::size_t>(s.input.size(), 4 * msgpack::detail::kEagerBytes)
+                         : msgpack::detail::kEagerBytes;
+  const auto max_count = limit / sizeof(Element);
   return frame.count() <= max_count ? static_cast<std::size_t>(frame.count()) : max_count;
 }
 
@@ -1274,7 +1487,7 @@ EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
   using Storage = typename Value::storage_type;
   if constexpr (::hosq::detail::document_text<Dec>) {
     std::string_view sv;
-    if (!storage || !(msgpack::detail::read_string_span(p, end, sv)) ||
+    if (!storage || !msgpack::detail::read_string_span(p, end, sv) ||
         (CheckUtf8 && !::hosq::detail::valid_binary_owned_utf8(sv)))
       return false;
     value.value() = sv;
@@ -1289,7 +1502,7 @@ EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
     if (!msgpack::detail::read_array_length(cur, end, len)) return false;
     // Bound speculative allocation. Publish the slice only after the entire
     // array passes validation, leaving diagnostics to the normal reader.
-    if (len > (std::size_t{1024} * 1024) / sizeof(T)) return false;
+    if (len > msgpack::detail::kEagerBytes / sizeof(T)) return false;
     T* out = len ? storage->slots<T>(len) : nullptr;
     for (std::size_t i = 0; i < len; ++i) {
       T item;
@@ -1323,7 +1536,7 @@ EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
     } else
       return false;
     if (std::cmp_greater(count, (end - cur) / 2) ||
-        count > (std::size_t{1024} * 1024) / sizeof(std::pair<std::string, std::string>))
+        count > msgpack::detail::kEagerBytes / sizeof(std::pair<std::string, std::string>))
       return false;
     Storage entries;
     entries.reserve(static_cast<std::size_t>(count));
@@ -1347,8 +1560,7 @@ EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
     if (!msgpack::detail::read_array_length(cur, end, len)) return false;
     // Do not reserve from a large untrusted count. Fall back with the
     // cursor and destination unchanged on any mismatch.
-    constexpr std::size_t eager_bytes = std::size_t{1024} * 1024;
-    if (len > eager_bytes / sizeof(std::string)) return false;
+    if (len > msgpack::detail::kEagerBytes / sizeof(std::string)) return false;
     std::vector<std::string> strings;
     strings.reserve(static_cast<std::size_t>(len));
     for (std::size_t i = 0; i < len; ++i) {
@@ -1361,153 +1573,33 @@ EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
     value.value() = std::move(strings);
     return true;
   } else if constexpr (::hosq::detail::TypedNumArrayPipelineInfo<Dec>::value) {
-    using ArrayInfo = ::hosq::detail::TypedNumArrayPipelineInfo<Dec>;
-    using ElemT = typename ArrayInfo::elem_type;
-    constexpr bool is_float = ArrayInfo::floating;
-    if (depth >= N || p >= end) return false;
-    const auto* cur = p;
-    std::uint64_t len = 0;
-    if (!msgpack::detail::read_array_length(cur, end, len)) return false;
-    const unsigned m = *p;
-    if (len == 0) {
-      value.value() = std::vector<ElemT>{};
-      p = cur;
-      return true;
-    }
-    // A fixarray carries at most fifteen values. Decode into uninitialized
-    // local storage before constructing one exact allocation: vector::resize
-    // would zero every slot, only for the parser to overwrite it.
-    if constexpr ((is_float && std::same_as<ElemT, double>) ||
-                  (!is_float && std::integral<ElemT> && !std::same_as<ElemT, bool>)) {
-      if (m >= 0x90 && m <= 0x9f) {
-        std::array<ElemT, 15> decoded{};
-        const auto n = static_cast<std::size_t>(len);
-        if (n <= static_cast<std::size_t>(end - cur) / 9) {
-          cur = msgpack::detail::read_fixed_array_items<is_float, false>(cur, end, decoded.data(),
-                                                                         decoded.data() + n);
-        } else {
-          cur = msgpack::detail::read_fixed_array_items<is_float, true>(cur, end, decoded.data(),
-                                                                        decoded.data() + n);
-        }
-        if (!cur)
-          return false;
-        else
-          value.value() = std::vector<ElemT>(decoded.data(), decoded.data() + n);
-        p = cur;
-        return true;
-      }
-    }
-    constexpr std::size_t eager_byte_limit = std::size_t{1024} * 1024;
-    if constexpr (!is_float &&
-                  (std::same_as<ElemT, std::int32_t> || std::same_as<ElemT, std::int64_t>)) {
-      if (len <= eager_byte_limit / sizeof(ElemT)) {
-        const auto count = static_cast<std::size_t>(len);
-        auto& vec = value.value();
-        // Rollback can discard a new allocation only when there was no
-        // prior capacity or data pointer to preserve.
-        if (vec.capacity() == 0 && vec.data() == nullptr) {
-          vec.resize(count);
-          cur = msgpack::detail::read_integer_vector(cur, end, vec);
-          if (cur == nullptr) {
-            std::vector<ElemT>{}.swap(vec);
-            return false;
-          }
-          p = cur;
-          return true;
-        }
-      }
-    }
-    std::vector<ElemT> vec;
-    if (len <= eager_byte_limit / sizeof(ElemT)) {
-      if constexpr (!is_float &&
-                    (std::same_as<ElemT, std::int32_t> || std::same_as<ElemT, std::int64_t>)) {
-        vec.resize(static_cast<std::size_t>(len));
-        cur = msgpack::detail::read_integer_vector(cur, end, vec);
-        if (cur == nullptr) return false;
-      } else if constexpr (is_float && std::same_as<ElemT, double>) {
-        vec.resize(static_cast<std::size_t>(len));
-        if (!msgpack::detail::read_double_vector(cur, end, vec)) return false;
-      } else {
-        vec.resize(static_cast<std::size_t>(len));
-        for (auto& v : vec)
-          if (!msgpack::detail::read_typed_array_element<is_float>(cur, end, v)) return false;
-      }
-    } else {
-      vec.reserve(static_cast<std::size_t>(len));
-      for (std::uint64_t i = 0; i < len; ++i) {
-        ElemT v{};
-        if (!msgpack::detail::read_typed_array_element<is_float>(cur, end, v)) return false;
-        vec.push_back(v);
-      }
-    }
-    value.value() = std::move(vec);
-    p = cur;
+    using Array = ::hosq::detail::TypedNumArrayPipelineInfo<Dec>;
+    return depth < N && msgpack::detail::read_number_array<Array::floating>(p, end, value.value());
+  }
+  if constexpr (::hosq::detail::BinaryIntegerPipeline<Dec, Storage>) {
+    Storage v{};
+    if (!msgpack::detail::read_int_local(p, end, v)) return false;
+    value.value() = v;
     return true;
-  }
-  if constexpr (decode::detail::Number<Storage>) {
-    if constexpr (std::same_as<Dec, Pipeline<scan::detail::ScanScalar{},
-                                             decode::detail::NumberImpl<Storage>{},
-                                             store::detail::AssignImpl{}>>) {
-      if constexpr (std::integral<Storage> && !std::same_as<Storage, bool>) {
-        Storage v{};
-        if (!msgpack::detail::read_int_local(p, end, v)) return false;
-        value.value() = v;
-        return true;
-      } else if constexpr (std::same_as<Storage, double>) {
-        double v{};
-        if (!msgpack::detail::read_double_local(p, end, v)) return false;
-        value.value() = v;
-        return true;
-      }
-    }
-  }
-  if constexpr (std::same_as<Dec,
-                             Pipeline<scan::detail::ScanScalar{}, decode::detail::StringViewImpl{},
-                                      store::detail::AssignImpl{}>>) {
+  } else if constexpr (::hosq::detail::BinaryDoublePipeline<Dec, Storage>) {
+    double v{};
+    if (!msgpack::detail::read_double_local(p, end, v)) return false;
+    value.value() = v;
+    return true;
+  } else if constexpr (::hosq::detail::BinaryStringViewPipeline<Dec>) {
     std::string_view sv;
     if (!msgpack::detail::read_string_span(p, end, sv)) return false;
     value.value() = sv;
     return true;
-  } else if constexpr (std::same_as<
-                           Dec, Pipeline<scan::detail::ScanScalar{}, decode::detail::BooleanImpl{},
-                                         store::detail::AssignImpl{}>>) {
+  } else if constexpr (::hosq::detail::BinaryBooleanPipeline<Dec>) {
     if (p >= end || (*p != 0xc2 && *p != 0xc3)) return false;
     value.value() = (*p++ == 0xc3);
     return true;
-  } else {
-    using Inner = Storage;
-    if constexpr (std::integral<Inner> && !std::same_as<Inner, bool>) {
-      if constexpr (std::same_as<Dec, Pipeline<scan::detail::ScanScalar{},
-                                               decode::detail::TypedNumberImpl<Inner, false>{},
-                                               store::detail::OnceImpl{}>>) {
-        Inner v{};
-        if (!msgpack::detail::read_int_local(p, end, v)) return false;
-        value.value() = v;
-        return true;
-      }
-    }
-    if constexpr (std::same_as<Dec, Pipeline<scan::detail::ScanScalar{},
-                                             decode::detail::TypedNumberImpl<double, true>{},
-                                             store::detail::OnceImpl{}>>) {
-      double v{};
-      if (!msgpack::detail::read_double_local(p, end, v)) return false;
-      value.value() = v;
-      return true;
-    } else if constexpr (std::same_as<Dec, Pipeline<scan::detail::ScanScalar{},
-                                                    decode::detail::TypedBooleanImpl{},
-                                                    store::detail::OnceImpl{}>>) {
-      if (p >= end || (*p != 0xc2 && *p != 0xc3)) return false;
-      value.value() = *p++ == 0xc3;
-      return true;
-    } else if constexpr (std::same_as<Dec,
-                                      Pipeline<scan::detail::ScanScalar{},
-                                               decode::detail::ScalarCodecImpl<std::nullptr_t>{},
-                                               store::detail::OnceImpl{}>>) {
-      if (p >= end || *p != 0xc0) return false;
-      ++p;
-      value.value() = nullptr;
-      return true;
-    }
+  } else if constexpr (::hosq::detail::BinaryNullPipeline<Dec>) {
+    if (p >= end || *p != 0xc0) return false;
+    ++p;
+    value.value() = nullptr;
+    return true;
   }
   return false;
 }
@@ -1603,54 +1695,22 @@ auto EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf
   while (rem >= 2) {
     const auto* key_start = p;
     std::string_view key;
-    if (!msgpack::detail::read_string_span(p, end, key)) {
-      if constexpr (SkipUnknown) {
-        p = key_start;
-        ErrorCode err = ErrorCode::ok;
-        if (!msgpack::detail::skip_items<N>(p, end, 2, s.frames.size(), err)) {
-          s.pos = static_cast<std::size_t>(key_start - base);
-          s.frames.back().set_remaining(rem);
-          return false;
-        }
-        rem -= 2;
-        continue;
-      } else {
-        s.pos = static_cast<std::size_t>(key_start - base);
-        s.frames.back().set_remaining(rem);
-        return false;
-      }
-    }
+    const bool text_key = msgpack::detail::read_string_span(p, end, key);
     rem -= 2;
-    if (match_member(key)) {
-      if (!ok) {
-        if (!s.failure) {
-          s.pos = static_cast<std::size_t>(key_start - base);
-          s.frames.back().set_remaining(rem + 2);
-        }
-        return false;
-      }
+    if (text_key && match_member(key)) {
+      if (ok) continue;
+      if (s.failure) return false;
     } else if constexpr (SkipUnknown) {
+      // Non-text keys leave both slots unread. A text key leaves only its value.
       ErrorCode err = ErrorCode::ok;
-      if (!msgpack::detail::skip_items<N>(p, end, 1, s.frames.size(), err)) {
-        s.pos = static_cast<std::size_t>(key_start - base);
-        s.frames.back().set_remaining(rem + 2);
-        return false;
-      }
-    } else {
-      s.pos = static_cast<std::size_t>(key_start - base);
-      s.frames.back().set_remaining(rem + 2);
-      return false;
+      if (msgpack::detail::skip_items<N>(p, end, text_key ? 1 : 2, s.frames.size(), err)) continue;
     }
+    // A declined field is retried from its key. Never replay earlier handlers.
+    s.pos = static_cast<std::size_t>(key_start - base);
+    s.frames.back().set_remaining(rem + 2);
+    return false;
   }
-  if (rem == 0) {
-    s.pos = static_cast<std::size_t>(p - base);
-    s.frames.pop_back();
-    s.token = {s.pos, 0, TokenType::ObjectEnd, 0};
-    return true;
-  }
-  s.pos = static_cast<std::size_t>(p - base);
-  s.frames.back().set_remaining(rem);
-  return false;
+  return msgpack::detail::finish_map(s, static_cast<std::size_t>(p - base), rem);
 }
 
 template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
@@ -1685,37 +1745,13 @@ HOSQ_ALWAYS_INLINE auto EntryInput<msgpack::reader_impl::Reader<
   auto read_next_declared_member = [&]<class Entry>(Entry& entry) HOSQ_ALWAYS_INLINE_ATTR -> bool {
     using RawEntry = std::remove_cvref_t<Entry>;
     if constexpr (::hosq::detail::ConstKeyEntryT<RawEntry>) {
-      constexpr auto key = RawEntry::key_literal.view();
-      const auto* key_start = p;
-      bool key_matched = false;
-      if constexpr (key.size() <= 31) {
-        // Compare the canonical short-string header and contents together.
-        static constexpr auto wire_key = []() -> auto {
-          constexpr auto name = RawEntry::key_literal.view();
-          std::array<unsigned char, name.size() + 1> bytes{};
-          bytes[0] = static_cast<unsigned char>(0xa0 + name.size());
-          std::copy(name.begin(), name.end(), bytes.begin() + 1);
-          return bytes;
-        }();
-        if (static_cast<std::size_t>(end - p) >= wire_key.size() &&
-            std::memcmp(p, wire_key.data(), wire_key.size()) == 0) {
-          p += 1 + key.size();
-          key_matched = true;
-        }
-      } else {
-        std::string_view ksv;
-        if (msgpack::detail::read_string_span(p, end, ksv) && ksv == key) {
-          key_matched = true;
-        }
-      }
-      if (key_matched) {
-        auto& val = ::hosq::detail::EntryAccess::value_elem(entry);
-        if (try_decode_local(val, p, end, depth, s.document_storage)) {
-          ++consumed;
-          return true;
-        }
-      }
-      p = key_start;
+      const auto* cur = p;
+      if (!msgpack::detail::read_ordered_key<RawEntry::key_literal>(cur, end)) return false;
+      auto& val = ::hosq::detail::EntryAccess::value_elem(entry);
+      if (!try_decode_local(val, cur, end, depth, s.document_storage)) return false;
+      p = cur;
+      ++consumed;
+      return true;
     }
     return false;
   };
@@ -1744,15 +1780,7 @@ HOSQ_ALWAYS_INLINE auto EntryInput<msgpack::reader_impl::Reader<
     rem = s.frames.back().count();
     p = base + s.pos;
   }
-  if (rem == 0) {
-    s.pos = static_cast<std::size_t>(p - base);
-    s.frames.pop_back();
-    s.token = {s.pos, 0, TokenType::ObjectEnd, 0};
-    return true;
-  }
-  s.pos = static_cast<std::size_t>(p - base);
-  s.frames.back().set_remaining(rem);
-  return false;
+  return msgpack::detail::finish_map(s, static_cast<std::size_t>(p - base), rem);
 }
 
 template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
@@ -1828,7 +1856,7 @@ auto DecodeDom<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
   ::hosq::detail::prepare_dom_capture(data, s, true);
   const auto remaining = static_cast<std::size_t>(end - p);
   if (remaining >= 64) {
-    data.nodes.reserve(remaining / 4 + 16);
+    ::hosq::detail::reserve_binary_nodes(data, s.input.substr(s.pos), 4);
     if (data.wire.external.empty()) data.arena.reserve(remaining);
   }
 
@@ -1878,39 +1906,26 @@ auto DecodeDom<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
         return true;
       }
       if ((b & 0xe0u) == 0xa0u) return push_str(b & 0x1fu);
-      if ((b & 0xf0u) == 0x90u) {
+      if ((b & 0xe0u) == 0x80u) {
         if (depth + 1 >= eff_max_depth) [[unlikely]]
           return false;
-        return self(self, false, b & 0x0fu, depth + 1);
-      }
-      if ((b & 0xf0u) == 0x80u) {
-        if (depth + 1 >= eff_max_depth) [[unlikely]]
-          return false;
-        return self(self, true, b & 0x0fu, depth + 1);
+        return self(self, b < 0x90u, b & 0x0fu, depth + 1);
       }
       switch (b) {
         case 0xc0u:
           push_leaf(DomKind::Null, 0, 0, 0);
           return true;
         case 0xc2u:
-          push_leaf(DomKind::Bool, 0, 0, 0);
-          return true;
         case 0xc3u:
-          push_leaf(DomKind::Bool, 1, 0, 0);
+          push_leaf(DomKind::Bool, static_cast<std::uint8_t>(b == 0xc3u), 0, 0);
           return true;
         case 0xc4u:
-          if (end - p < 1) return false;
-          return push_bin(*p++);
-        case 0xc5u: {
-          if (end - p < 2) return false;
-          const auto len = ::hosq::detail::wire_integer::load<std::uint16_t>(p, false);
-          p += 2;
-          return push_bin(len);
-        }
+        case 0xc5u:
         case 0xc6u: {
-          if (end - p < 4) return false;
-          const auto len = ::hosq::detail::wire_integer::load<std::uint32_t>(p, false);
-          p += 4;
+          const auto width = 1u << (b - 0xc4u);
+          if (std::cmp_less(end - p, width)) return false;
+          const auto len = static_cast<std::uint32_t>(msgpack::detail::load_be(p, width));
+          p += width;
           return push_bin(len);
         }
         case 0xcau: {
@@ -1986,43 +2001,23 @@ auto DecodeDom<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
           return true;
         }
         case 0xd9u:
-          if (end - p < 1) return false;
-          return push_str(*p++);
-        case 0xdau: {
-          if (end - p < 2) return false;
-          const auto len = ::hosq::detail::wire_integer::load<std::uint16_t>(p, false);
-          p += 2;
-          return push_str(len);
-        }
+        case 0xdau:
         case 0xdbu: {
-          if (end - p < 4) return false;
-          const auto len = ::hosq::detail::wire_integer::load<std::uint32_t>(p, false);
-          p += 4;
+          const auto width = 1u << (b - 0xd9u);
+          if (std::cmp_less(end - p, width)) return false;
+          const auto len = static_cast<std::uint32_t>(msgpack::detail::load_be(p, width));
+          p += width;
           return push_str(len);
         }
-        case 0xdcu: {
-          if (depth + 1 >= eff_max_depth || end - p < 2) return false;
-          const auto n = ::hosq::detail::wire_integer::load<std::uint16_t>(p, false);
-          p += 2;
-          return self(self, false, n, depth + 1);
-        }
-        case 0xddu: {
-          if (depth + 1 >= eff_max_depth || end - p < 4) return false;
-          const auto n = ::hosq::detail::wire_integer::load<std::uint32_t>(p, false);
-          p += 4;
-          return self(self, false, n, depth + 1);
-        }
-        case 0xdeu: {
-          if (depth + 1 >= eff_max_depth || end - p < 2) return false;
-          const auto n = ::hosq::detail::wire_integer::load<std::uint16_t>(p, false);
-          p += 2;
-          return self(self, true, n, depth + 1);
-        }
+        case 0xdcu:
+        case 0xddu:
+        case 0xdeu:
         case 0xdfu: {
-          if (depth + 1 >= eff_max_depth || end - p < 4) return false;
-          const auto n = ::hosq::detail::wire_integer::load<std::uint32_t>(p, false);
-          p += 4;
-          return self(self, true, n, depth + 1);
+          const unsigned width = (b & 1u) ? 4 : 2;
+          if (depth + 1 >= eff_max_depth || std::cmp_less(end - p, width)) return false;
+          const auto n = static_cast<std::uint32_t>(msgpack::detail::load_be(p, width));
+          p += width;
+          return self(self, b >= 0xdeu, n, depth + 1);
         }
         default:
           return false;
@@ -2045,25 +2040,7 @@ auto DecodeDom<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
         if (!parse_val()) return false;
       }
     } else {
-      static constexpr auto specs = []() -> std::array<::hosq::detail::ScalarTag, 256> {
-        std::array<::hosq::detail::ScalarTag, 256> map{};
-        auto integer = [&](unsigned b, int n) -> void {
-          map[b] = {.kind = DomKind::Int64,
-                    .aux = 0,
-                    .width = 1,
-                    .immediate = static_cast<std::int8_t>(n)};
-        };
-        for (unsigned i = 0; i < 128; ++i) integer(i, static_cast<int>(i));
-        for (unsigned i = 224; i < 256; ++i) integer(i, static_cast<int>(i) - 256);
-        map[0xc0] = {.kind = DomKind::Null, .aux = 0, .width = 1, .immediate = 0};
-        map[0xc2] = {.kind = DomKind::Bool, .aux = 0, .width = 1, .immediate = 0};
-        map[0xc3] = {.kind = DomKind::Bool, .aux = 1, .width = 1, .immediate = 0};
-        map[0xcb] = {.kind = DomKind::Double, .aux = 0, .width = 9, .immediate = 0};
-        map[0xcc] = {.kind = DomKind::Int64, .aux = 0, .width = 2, .immediate = 0};
-        map[0xcd] = {.kind = DomKind::Int64, .aux = 0, .width = 3, .immediate = 0};
-        map[0xce] = {.kind = DomKind::Int64, .aux = 0, .width = 5, .immediate = 0};
-        return map;
-      }();
+      constexpr auto& specs = msgpack::detail::dom_scalar_tags;
       Keys keys;
       for (std::uint32_t i = 0; i < count; ++i) {
         const auto key = static_cast<std::uint32_t>(data.nodes.size());
