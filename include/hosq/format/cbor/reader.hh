@@ -1066,6 +1066,54 @@ HOSQ_ALWAYS_INLINE auto read_number_array(const unsigned char*& p, const unsigne
   return true;
 }
 
+// RFC 8746 arrays carry a single numeric tag and a definite byte string.
+// Both root and nested arrays use this path after the byte count is checked.
+inline auto append_typed_array(::hosq::detail::DomData& data, const unsigned char*& p, unsigned tag,
+                               std::uint64_t count) -> bool {
+  using ::hosq::detail::DomNode;
+  using ::hosq::detail::kDomNullIdx;
+  const auto start = static_cast<std::uint32_t>(data.nodes.size());
+  if (count >= kDomNullIdx - start) return false;
+  const auto last = start + static_cast<std::uint32_t>(count);
+  const auto width = array_width(tag);
+  const bool little = (tag & 4u) != 0;
+  data.nodes.reserve(last + 1);
+  auto* nodes = data.nodes.data();
+  nodes[start] = {
+      .kind = DomKind::Array, .next_sibling = last + 1, .count = static_cast<std::uint32_t>(count)};
+  nodes[start].set_children(count ? start + 1 : kDomNullIdx, count ? last : kDomNullIdx);
+  if (count) {
+    auto fill = [&](auto convert) -> void {
+      for (auto i = start + 1; i <= last; ++i, p += width) {
+        const auto bits = ::hosq::detail::wire_integer::load(p, width, little);
+        nodes[i] = convert(bits, i + 1);
+      }
+    };
+    if (tag < 72) {
+      fill([](std::uint64_t bits, std::uint32_t next) -> DomNode {
+        return DomNode::leaf(bits >> 63 ? DomKind::Uint64 : DomKind::Int64, 0, next, 0, bits);
+      });
+    } else if (tag < 80) {
+      const auto sign = std::uint64_t{1} << (width * 8 - 1);
+      fill([sign](std::uint64_t bits, std::uint32_t next) -> DomNode {
+        return DomNode::leaf(DomKind::Int64, 0, next, 0, (bits ^ sign) - sign);
+      });
+    } else {
+      fill([width](std::uint64_t bits, std::uint32_t next) -> DomNode {
+        if (width == 2)
+          bits = std::bit_cast<std::uint64_t>(decode_half(static_cast<std::uint16_t>(bits)));
+        else if (width == 4)
+          bits = std::bit_cast<std::uint64_t>(
+              static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(bits))));
+        return DomNode::leaf(DomKind::Double, 0, next, 0, bits);
+      });
+    }
+    nodes[last].next_sibling = kDomNullIdx;
+  }
+  data.nodes.set_size_unchecked(last + 1);
+  return true;
+}
+
 // Scalar map values whose complete wire width is known from the first byte.
 inline constexpr auto dom_scalar_tags = []() -> std::array<::hosq::detail::ScalarTag, 256> {
   std::array<::hosq::detail::ScalarTag, 256> map{};
@@ -1811,13 +1859,12 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
 
   const bool is_obj = s.token.type == TokenType::ObjectBegin;
   const bool is_arr = s.token.type == TokenType::ArrayBegin;
-  if (s.array_tag || (!is_obj && !is_arr) || s.frames.empty() || max_depth == 0) return fallback();
+  if ((!is_obj && !is_arr) || s.frames.empty() || max_depth == 0) return fallback();
 
-  const std::uint64_t rem = s.frames.back().remaining();
-  if (rem == std::numeric_limits<std::uint64_t>::max()) return fallback();
-  if (is_obj && (rem & 1u) != 0) return fallback();
-  const std::uint64_t root_count = is_obj ? (rem >> 1) : rem;
-  if (root_count > std::numeric_limits<std::uint32_t>::max()) return fallback();
+  constexpr auto indefinite = Reader::PackedCountedFrame::indefinite;
+  const auto rem = s.frames.back().remaining();
+  const auto root_count = is_obj && rem != indefinite ? rem >> 1 : rem;
+  if (rem != indefinite && is_obj && (rem & 1u) != 0) return fallback();
 
   const std::size_t eff_max_depth =
       std::min(max_depth, N >= s.frames.size() ? N - s.frames.size() + 1 : std::size_t{0});
@@ -1830,7 +1877,7 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
   ::hosq::detail::DomData data;
   ::hosq::detail::prepare_dom_capture(data, s, true);
   const auto remaining = static_cast<std::size_t>(end - p);
-  if (remaining >= 64) {
+  if (remaining >= 64 && !s.array_tag) {
     ::hosq::detail::reserve_binary_nodes(data, s.input.substr(s.pos), 4);
     if (data.wire.external.empty()) data.arena.reserve(remaining);
   }
@@ -1861,7 +1908,7 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
   };
 
   auto parse_container = [&](auto&& self, bool obj, std::uint64_t count, std::size_t depth) -> bool {
-    if (count > std::numeric_limits<std::uint32_t>::max()) return false;
+    if (count != indefinite && count > std::numeric_limits<std::uint32_t>::max()) return false;
     const auto cidx = static_cast<std::uint32_t>(data.nodes.size());
     data.nodes.push_back({.kind = obj ? DomKind::Object : DomKind::Array});
     if (count == 0) {
@@ -1872,7 +1919,24 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
 
     auto parse_val = [&]() -> bool {
       if (p >= end) return false;
-      const unsigned b = *p++;
+      unsigned b = *p++;
+      // Ordinary tags are transparent. A typed array tag must immediately
+      // precede its byte string, even if another tag wrapped the array.
+      while ((b >> 5) == 6) [[unlikely]] {
+        std::uint64_t tag = 0;
+        if (!cbor::detail::read_arg(p, end, b & 31u, tag) || p == end) return false;
+        b = *p++;
+        if (tag >= 64 && tag <= 87) {
+          const auto id = static_cast<unsigned>(tag);
+          const auto width = cbor::detail::array_width(id);
+          std::uint64_t bytes = 0;
+          if (depth + 1 >= eff_max_depth || id == 76 || width > 8 || (b >> 5) != 2 ||
+              !cbor::detail::read_arg(p, end, b & 31u, bytes) || std::cmp_greater(bytes, end - p) ||
+              bytes % width != 0)
+            return false;
+          return cbor::detail::append_typed_array(data, p, id, bytes / width);
+        }
+      }
       const unsigned major = b >> 5;
       const unsigned ai = b & 31u;
       switch (major) {
@@ -1911,8 +1975,8 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
         case 5: {
           if (depth + 1 >= eff_max_depth) [[unlikely]]
             return false;
-          std::uint64_t n = 0;
-          if (!cbor::detail::read_arg(p, end, ai, n)) return false;
+          std::uint64_t n = indefinite;
+          if (ai != 31 && (!cbor::detail::read_arg(p, end, ai, n) || n == indefinite)) return false;
           return self(self, major == 5, n, depth + 1);
         }
         case 7: {
@@ -1920,26 +1984,15 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
             push_leaf(DomKind::Bool, static_cast<std::uint8_t>(ai == 21), 0, 0);
             return true;
           }
-          if (ai == 22) {
+          if (ai == 22 || ai == 23) {
             push_leaf(DomKind::Null, 0, 0, 0);
             return true;
           }
-          if (ai == 26) {
-            if (end - p < 4) return false;
-            const auto bits = ::hosq::detail::wire_integer::load<std::uint32_t>(p, false);
-            p += 4;
-            const auto d = static_cast<double>(std::bit_cast<float>(bits));
-            push_leaf(DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
-            return true;
-          }
-          if (ai == 27) {
-            if (end - p < 8) return false;
-            const auto bits = ::hosq::detail::wire_integer::load<std::uint64_t>(p, false);
-            p += 8;
-            push_leaf(DomKind::Double, 0, 0, bits);
-            return true;
-          }
-          return false;
+          --p;
+          double d{};
+          if (!cbor::detail::read_double_local(p, end, d)) return false;
+          push_leaf(DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(d));
+          return true;
         }
         default:
           return false;
@@ -1947,7 +2000,22 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
     };
 
     std::uint32_t last = ::hosq::detail::kDomNullIdx;
-    if (!obj) {
+    if (count == indefinite) [[unlikely]] {
+      Keys keys;
+      count = 0;
+      while (p != end && *p != 0xff) {
+        if (count == std::numeric_limits<std::uint32_t>::max()) return false;
+        if (obj) {
+          const auto key = static_cast<std::uint32_t>(data.nodes.size());
+          if (!parse_val() || !keys.insert(data, key)) return false;
+        }
+        last = static_cast<std::uint32_t>(data.nodes.size());
+        if (!parse_val()) return false;
+        ++count;
+      }
+      if (p == end) return false;
+      ++p;
+    } else if (!obj) {
       auto i = ::hosq::detail::append_number_run<0xfb, 0x1a>(
           data.nodes, p, end, static_cast<std::uint32_t>(count),
           [](unsigned char b, std::int64_t& value) -> bool {
@@ -1955,8 +2023,12 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
             if (b >= 56 || (b & 31) >= 24) return false;
             value = b < 24 ? b : 31 - b;
             return true;
-          });
+          },
+          cbor::detail::read_int_local<std::int64_t>);
       if (i == count) last = static_cast<std::uint32_t>(data.nodes.size() - 1);
+      if (count - i >= 4 && depth + 1 < eff_max_depth)
+        i += ::hosq::detail::append_float_pairs<0x82, 0xfb>(
+            data.nodes, p, end, static_cast<std::uint32_t>(count - i), last);
       for (; i < count; ++i) {
         last = static_cast<std::uint32_t>(data.nodes.size());
         if (!parse_val()) return false;
@@ -1996,19 +2068,25 @@ auto DecodeDom<cbor::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
       }
     }
 
-    data.nodes[last].next_sibling = ::hosq::detail::kDomNullIdx;
+    if (count) data.nodes[last].next_sibling = ::hosq::detail::kDomNullIdx;
     data.nodes[cidx].count = static_cast<std::uint32_t>(count);
-    data.nodes[cidx].set_children(cidx + 1, last);
+    data.nodes[cidx].set_children(count ? cidx + 1 : ::hosq::detail::kDomNullIdx, last);
     data.nodes[cidx].next_sibling = static_cast<std::uint32_t>(data.nodes.size());
     return true;
   };
 
-  if (!parse_container(parse_container, is_obj, root_count, 0)) return fallback();
+  if (s.array_tag) {
+    if (!cbor::detail::append_typed_array(data, p, s.array_tag, root_count)) return fallback();
+    s.array_tag = 0;
+  } else if (!parse_container(parse_container, is_obj, root_count, 0)) {
+    return fallback();
+  }
   data.nodes[0].next_sibling = ::hosq::detail::kDomNullIdx;
 
   s.pos = static_cast<std::size_t>(p - base);
   s.frames.pop_back();
-  s.token = {s.pos, 0, is_obj ? TokenType::ObjectEnd : TokenType::ArrayEnd, 0};
+  const std::size_t stop = rem == indefinite ? 1 : 0;
+  s.token = {s.pos - stop, stop, is_obj ? TokenType::ObjectEnd : TokenType::ArrayEnd, 0};
   return ::hosq::detail::DomInternalAccess::make(std::move(data));
 }
 

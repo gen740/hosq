@@ -928,27 +928,106 @@ struct DomCapture {
     }
   }
 
-  // A pair of inline reals needs one array node and two adjacent leaves.
-  // read_vector has checked both the payload and the two type bytes.
+  static auto real_tags(const unsigned char* tags) noexcept -> bool {
+    return (load_word<std::uint16_t>(tags) & 0xfcfcU) == 0x0c0cU;
+  }
+
+  static HOSQ_ALWAYS_INLINE void write_real_pair(::hosq::detail::DomNode* node, std::uint32_t start,
+                                                 const unsigned char* p, std::size_t w) {
+    ::hosq::detail::write_dom_double_pair(node, start, load_le_f(p, w), load_le_f(p + w, w));
+  }
+
+  // read_vector has checked the payload and, for untyped vectors, the type table.
   HOSQ_ALWAYS_INLINE auto append_real_pair(const Frame& frame) -> bool {
     const auto w = frame.elem_width;
     if (frame.len != 2 || (w != 4 && w != 8)) return false;
     const auto* p = base + frame.data_pos;
-    std::uint16_t tags{};
-    std::memcpy(&tags, p + 2 * w, sizeof(tags));
-    if ((tags & 0xfcfcU) != 0x0c0cU) return false;
+    if (frame.fixed_type ? (frame.fixed_type >> 2) != 3 : !real_tags(p + 2 * w)) return false;
     const auto start = static_cast<std::uint32_t>(data.nodes.size());
     if (start > ::hosq::detail::kDomNullIdx - 3) return false;
     data.nodes.reserve(start + 3);
-    auto* node = data.nodes.data() + start;
-    node[0] = {.kind = DomKind::Array, .next_sibling = start + 3, .count = 2};
-    node[0].set_children(start + 1, start + 2);
-    using Node = ::hosq::detail::DomNode;
-    node[1] =
-        Node::leaf(DomKind::Double, 0, start + 2, 0, std::bit_cast<std::uint64_t>(load_le_f(p, w)));
-    node[2] = Node::leaf(DomKind::Double, 0, ::hosq::detail::kDomNullIdx, 0,
-                         std::bit_cast<std::uint64_t>(load_le_f(p + w, w)));
+    write_real_pair(data.nodes.data() + start, start, p, w);
     data.nodes.set_size_unchecked(start + 3);
+    return true;
+  }
+
+  // A run of equally encoded pairs shares a layout, but each offset is independent.
+  // Use only spare capacity. Resume ordinary traversal at the first different child.
+  auto append_pair_prefix(const Frame& frame, const unsigned char* types) -> std::size_t {
+    const auto packed = types[0];
+    const unsigned type = packed >> 2;
+    if ((type != 10 && type != 13 && type != 18) || (packed & 3u) < 2) return 0;
+    auto index = static_cast<std::uint32_t>(data.nodes.size());
+    const auto limit = std::min(frame.len, (data.nodes.capacity() - index) / 3);
+    auto* nodes = data.nodes.data();
+    auto pairs = [&]<std::size_t Width>() -> std::size_t {
+      std::size_t i = 0;
+      auto pos = frame.data_pos;
+      for (; i < limit && types[i] == packed; ++i, pos += frame.elem_width) {
+        const auto rel = load_le_u(base + pos, frame.elem_width);
+        if (rel > pos) break;
+        const auto target = pos - static_cast<std::size_t>(rel);
+        if (size - target < 2 * Width + (type == 10 ? 2 : 0)) break;
+        const auto* p = base + target;
+        if (type != 18 && (target < Width || load_le_u(p - Width, Width) != 2)) break;
+        if (type == 10 && !real_tags(p + 2 * Width)) break;
+        write_real_pair(nodes + index, index, p, Width);
+        index += 3;
+      }
+      data.nodes.set_size_unchecked(index);
+      return i;
+    };
+    return (packed & 3u) == 3 ? pairs.template operator()<8>() : pairs.template operator()<4>();
+  }
+
+  // Typed and fixed vectors have no type table. Validate the width once and
+  // materialize all numeric leaves without dispatching through the token reader.
+  auto append_typed_numbers(const Frame& frame) -> bool {
+    const auto type = frame.fixed_type >> 2;
+    if (type == 4 || (type == 3 && frame.elem_width < 4)) return false;
+    auto index = static_cast<std::uint32_t>(data.nodes.size());
+    if (frame.len > ::hosq::detail::kDomNullIdx - index) return false;
+    data.nodes.reserve(index + frame.len);
+    auto* nodes = data.nodes.data();
+    auto fill = [&]<unsigned Type>() -> void {
+      auto* p = base + frame.data_pos;
+      for (std::size_t i = 0; i < frame.len; ++i, p += frame.elem_width) {
+        DomKind kind = DomKind::Int64;
+        std::uint8_t aux = 0;
+        std::uint64_t bits = 0;
+        if constexpr (Type == 3) {
+          kind = DomKind::Double;
+          bits = std::bit_cast<std::uint64_t>(load_le_f(p, frame.elem_width));
+        } else if constexpr (Type == 1) {
+          bits = std::bit_cast<std::uint64_t>(load_le_i(p, frame.elem_width));
+        } else if constexpr (Type == 2) {
+          bits = load_le_u(p, frame.elem_width);
+          if (bits >> 63) kind = DomKind::Uint64;
+        } else {
+          kind = DomKind::Bool;
+          aux = load_le_u(p, frame.elem_width) != 0;
+        }
+        nodes[index] = ::hosq::detail::DomNode::leaf(kind, aux, index + 1, 0, bits);
+        ++index;
+      }
+    };
+    switch (type) {
+      case 1:
+        fill.template operator()<1>();
+        break;
+      case 2:
+        fill.template operator()<2>();
+        break;
+      case 3:
+        fill.template operator()<3>();
+        break;
+      case 26:
+        fill.template operator()<26>();
+        break;
+      default:
+        return false;
+    }
+    data.nodes.set_size_unchecked(index);
     return true;
   }
 
@@ -1015,15 +1094,23 @@ struct DomCapture {
         if (!read_string_at(base, pos, parent_w, child_w, size, sv)) return false;
         return push_valid_str(sv);
       }
-      case 6:
-      case 7:
-      case 8: {
-        std::size_t target = 0;
-        if (!indirect(base, pos, parent_w, size, target) || child_w > size - target) return false;
-        return push_number(ftype - 5, base + target, child_w);
-      }
       case 9:
-      case 10: {
+      case 10:
+      case 11:
+      case 12:
+      case 13:
+      case 14:
+      case 15:
+      case 16:
+      case 17:
+      case 18:
+      case 19:
+      case 20:
+      case 21:
+      case 22:
+      case 23:
+      case 24:
+      case 36: {
         if (depth >= max_depth) [[unlikely]]
           return false;
         Frame frame;
@@ -1033,18 +1120,8 @@ struct DomCapture {
         } else if (read_vector(base, size, pos, parent_w, packed, frame)) {
           return false;
         }
-        if (ftype == 10 && append_real_pair(frame)) return true;
+        if (ftype != 9 && append_real_pair(frame)) return true;
         return decode_container<false>(frame, depth);
-      }
-      case 25: {  // Blob
-        std::size_t bpos = 0;
-        if (!indirect(base, pos, parent_w, size, bpos) || bpos < child_w) return false;
-        const std::uint64_t len = load_le_u(base + bpos - child_w, child_w);
-        if (len > size - bpos || len > std::numeric_limits<std::uint32_t>::max()) return false;
-        const auto off =
-            ::hosq::detail::capture_slice(data, base + bpos, static_cast<std::size_t>(len));
-        push_leaf(DomKind::Binary, 0, static_cast<std::uint32_t>(len), off);
-        return true;
       }
       case 26: {  // Bool
         const bool b = load_le_u(base + pos, parent_w) != 0;
@@ -1076,6 +1153,24 @@ struct DomCapture {
       const unsigned type = packed >> 2;
       if (pos > size || frame.elem_width > size - pos) return false;
       if (type >= 1 && type <= 3) return push_number(type, base + pos, frame.elem_width);
+      if (type >= 6 && type <= 8) {
+        const std::size_t width = std::size_t{1} << (packed & 3u);
+        std::size_t target = 0;
+        if (!indirect(base, pos, frame.elem_width, size, target) || width > size - target)
+          return false;
+        return push_number(type - 5, base + target, width);
+      }
+      if (type == 25) {  // Blob
+        const std::size_t child_w = std::size_t{1} << (packed & 3u);
+        std::size_t bpos = 0;
+        if (!indirect(base, pos, frame.elem_width, size, bpos) || bpos < child_w) return false;
+        const std::uint64_t len = load_le_u(base + bpos - child_w, child_w);
+        if (len > size - bpos || len > std::numeric_limits<std::uint32_t>::max()) return false;
+        const auto off =
+            ::hosq::detail::capture_slice(data, base + bpos, static_cast<std::size_t>(len));
+        push_leaf(DomKind::Binary, 0, static_cast<std::uint32_t>(len), off);
+        return true;
+      }
       return decode_value(pos, frame.elem_width, packed, depth + 1);
     };
     if (object) {
@@ -1089,9 +1184,19 @@ struct DomCapture {
       }
     } else {
       std::size_t i = 0;
-      if constexpr (!Root) {
-        if (frame.len >= 4) i = append_number_prefix(frame, types);
-        if (i) last = static_cast<std::uint32_t>(data.nodes.size() - 1);
+      if (frame.fixed_type) {
+        if (frame.len && append_typed_numbers(frame)) {
+          i = frame.len;
+          last = static_cast<std::uint32_t>(data.nodes.size() - 1);
+        }
+      } else if (frame.len >= 4) {
+        if ((base[types] >> 2) <= 3) {
+          i = append_number_prefix(frame, types);
+          if (i) last = static_cast<std::uint32_t>(data.nodes.size() - 1);
+        } else if (depth + 1 < max_depth) {
+          i = append_pair_prefix(frame, base + types);
+          if (i) last = static_cast<std::uint32_t>(data.nodes.size() - 3);
+        }
       }
       for (; i < frame.len; ++i)
         if (!child(i)) return false;

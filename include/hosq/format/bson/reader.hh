@@ -992,6 +992,42 @@ inline auto finish_object(State& s, const char* p, const char* limit) -> bool {
   return true;
 }
 
+template <class State>
+[[gnu::noinline]] inline auto append_dom_extended(::hosq::detail::DomData& data, const State& s,
+                                                  unsigned marker, const char*& p, const char* limit)
+    -> bool {
+  switch (marker) {
+    case 0x07:  // ObjectId and Decimal128 preserve their wire bytes.
+    case 0x13: {
+      const bool id = marker == 0x07;
+      const auto width = id ? 12u : 16u;
+      if (std::cmp_less(limit - p, width)) return false;
+      const auto off = ::hosq::detail::capture_slice(data, p, width);
+      ::hosq::detail::push_dom_leaf(data, id ? DomKind::ObjectId : DomKind::Decimal128, 0, width,
+                                    off);
+      p += width;
+      return true;
+    }
+    case 0x09: {  // UTC datetime
+      if (limit - p < 8) return false;
+      const auto ms = std::bit_cast<std::int64_t>(load_le64(p));
+      ::hosq::detail::capture_binary_pod(data, s, DomKind::Instant,
+                                         ::hosq::detail::instant_from_milliseconds(ms));
+      p += 8;
+      return true;
+    }
+    case 0x11: {  // Timestamp stores the increment first.
+      if (limit - p < 8) return false;
+      const BsonTimestampValue value{.seconds = load_le32(p + 4), .increment = load_le32(p)};
+      ::hosq::detail::capture_binary_pod(data, s, DomKind::BsonTimestamp, value);
+      p += 8;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
 }  // namespace hosq::bson::detail
 
 namespace hosq::bson::reader_impl {
@@ -1807,6 +1843,7 @@ auto DecodeDom<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
     data.nodes.push_back(::hosq::detail::DomNode::leaf(kind, aux, next, count, payload));
   };
 
+  bool reserved_binary = false;
   auto parse_doc = [&](auto&& self, bool obj, const char* p, const char* limit,
                        std::size_t depth) -> bool {
     const auto cidx = static_cast<std::uint32_t>(data.nodes.size());
@@ -1862,7 +1899,19 @@ auto DecodeDom<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
           if (depth + 1 >= eff_max_depth) [[unlikely]]
             return false;
           const auto* end = bson::detail::document_end(p, limit);
-          if (!end || !self(self, marker == 0x03, p + 4, end, depth + 1)) return false;
+          if (!end) return false;
+          // Two BSON doubles occupy 4 + 2 * (type, index, NUL, 8 bytes)
+          // bytes before the final NUL. Check both indices and both types.
+          if (marker == 0x04 && end - p == 26 && std::memcmp(p + 4, "\x01\x30", 3) == 0 &&
+              std::memcmp(p + 15, "\x01\x31", 3) == 0 && data.nodes.capacity() - last >= 3) {
+            ::hosq::detail::write_dom_double_pair(
+                data.nodes.data() + last, last,
+                std::bit_cast<double>(bson::detail::load_le64(p + 7)),
+                std::bit_cast<double>(bson::detail::load_le64(p + 18)));
+            data.nodes.set_size_unchecked(last + 3);
+          } else if (!self(self, marker == 0x03, p + 4, end, depth + 1)) {
+            return false;
+          }
           p = end + 1;
           break;
         }
@@ -1871,8 +1920,15 @@ auto DecodeDom<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
           const auto blen = std::bit_cast<std::int32_t>(bson::detail::load_le32(p));
           const auto subtype = static_cast<std::uint8_t>(p[4]);
           p += 5;
-          if (blen < 0 || limit - p < blen || subtype == 2) return false;
-          const auto n = static_cast<std::size_t>(blen);
+          if (blen < 0 || limit - p < blen) return false;
+          auto n = static_cast<std::size_t>(blen);
+          if (subtype > 9 && subtype < 128) [[unlikely]]
+            reserved_binary = true;
+          if (subtype == 2) [[unlikely]] {
+            if (n < 4 || bson::detail::load_le32(p) != n - 4) return false;
+            p += 4;
+            n -= 4;
+          }
           const auto off = ::hosq::detail::capture_slice(data, p, n);
           p += n;
           push_leaf(DomKind::Binary, subtype, static_cast<std::uint32_t>(n), off);
@@ -1905,7 +1961,7 @@ auto DecodeDom<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
           break;
         }
         default:
-          return false;
+          if (!bson::detail::append_dom_extended(data, s, marker, p, limit)) return false;
       }
       ++count;
     }
@@ -1919,6 +1975,15 @@ auto DecodeDom<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>:
   };
 
   if (!parse_doc(parse_doc, root_is_obj, root_start, root_end, 0)) return fallback();
+  // Plain DOM capture preserves opaque subtypes. Documents that require
+  // BSON semantic decoding have always applied the token reader's stricter
+  // subtype check. Keep its diagnostics for that combination.
+  if (reserved_binary && std::ranges::any_of(data.nodes, [](const auto& node) -> bool {
+        return (node.kind == DomKind::Binary && node.aux == 2) || node.kind == DomKind::ObjectId ||
+               node.kind == DomKind::Decimal128 || node.kind == DomKind::Instant ||
+               node.kind == DomKind::BsonTimestamp;
+      }))
+    return fallback();
   data.nodes[0].next_sibling = ::hosq::detail::kDomNullIdx;
 
   s.pos = root_limit;

@@ -426,6 +426,38 @@ void test_json() {
   check(error.code == ErrorCode::depth_limit_exceeded, "JSON depth error");
 }
 
+template <class Reader>
+void check_native_dom_reuse(std::string_view wire, const char* label) {
+  hosq::Document<> doc;
+  auto read = [&]() -> void {
+    doc.reset();
+    doc.assign(wire);
+    check(!hosq::parse<Reader>(doc), label);
+  };
+  read();
+  check(count_allocations(read) == 0, label);
+}
+
+void test_native_dom_reuse() {
+  if constexpr (!hosq::detail::use_fast_paths) return;
+  using namespace std::string_view_literals;
+  // A generic writer need not produce these encodings. A single nested
+  // value used to force an owning retry even on a warmed document.
+  check_native_dom_reuse<flexbuffers::Reader<>>(
+      "\x02\x01\x02\x03\x04\x02\x05\x04\x2c\x40\x04\x28\x01"sv,
+      "FlexBuffers typed and fixed vectors");
+  check_native_dom_reuse<cbor::Reader<>>("\x9f\xf9\x3c\0\xd8\x40\x44\x01\x02\x03\x04\xff"sv,
+                                         "CBOR indefinite and typed arrays");
+  check_native_dom_reuse<msgpack::Reader<>>("\x92\xd8\x01ghijklmnopqrstuv\xd6\xff\0\0\0\x07"sv,
+                                            "MessagePack extension and timestamp");
+  check_native_dom_reuse<bson::Reader<>>("\x1f\0\0\0\x07i\0abcdefghijkl\x09t\0\0\0\0\0\0\0\0\0\0"sv,
+                                         "BSON ObjectId and date");
+  check_native_dom_reuse<json::Reader<>>(R"("a long escaped root\n\u2603")", "JSON string root");
+  check_native_dom_reuse<toml::Reader<>>("s = \"a\\tb\"\n[[items]]\nx = 0xFE_ED\nt = 2024-02-29\n",
+                                         "TOML table and date");
+  check_native_dom_reuse<yaml::Reader<>>("a: &a [1, 2]\nx: [*a, !!str 42]", "YAML alias and tag");
+}
+
 void test_toml_dom_reuse() {
   if constexpr (!hosq::detail::use_fast_paths) return;
   hosq::Document<> doc;
@@ -510,6 +542,7 @@ auto main() -> int {
     test_static_dom();
     test_json();
     test_small_projection();
+    test_native_dom_reuse();
     test_toml_dom_reuse();
     test_yaml_dom_reuse();
     test_series_reuse();
