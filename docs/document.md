@@ -58,10 +58,16 @@ Copying a view leaves its lifetime unchanged. Copy the text or elements you
 need before resetting the document. A shallow copy of an array of records
 can still contain views into the original document.
 
-The document stores the input once. Plain text can refer directly to those
-bytes. Decoded text and array elements can use the document arena. Some
-readers retain a temporary allocation when the final size becomes known
-only after decoding. A view does not guarantee zero heap allocation.
+For built-in JSON schemas, a `types::String` view can point into the
+document's own input even when the JSON contains escapes. The direct
+reader validates the document before decoding those strings in place.
+Passing a `std::string_view` to `assign` leaves the caller's bytes untouched.
+
+A typed document keeps input bytes, record arrays and decoded text alive
+for its views. The arena can grow in blocks without moving earlier arrays.
+The YAML reader can reuse blocks for its event tape and retain a separate
+text buffer for escaped and folded strings. These buffers can stay allocated
+after a read, even if the visible result is small.
 
 A copied `hosq::Dom` is independent. Moving out a DOM
 can preserve references to the wire. Compact the DOM before moving it out
@@ -86,8 +92,90 @@ still depends on its own backing storage.
   storage transfer. `read(path)` and `read(stream)` prepare bytes with the same
   64-byte zero padding, excluded from the logical input length.
 * `if (doc)` tests for a result. Parsing without new input returns `invalid_state`.
-* Call `reset()` to release a borrow and reuse input capacity and dynamic
-  DOM nodes. Typed fields may allocate again.
+* On a fresh dynamic document, `assign(view)` can allocate the input copy
+  and document state together. Small DOMs can fit their initial nodes in
+  the same allocation. Larger trees grow a separate node buffer.
+* For repeated reads, finish using the current views and call `reset()`
+  before the next `assign`. This releases any borrow and lets the document
+  reuse input and node capacity. A typed document destroys the old values
+  and rewinds its arena. Larger inputs, a different allocation order and
+  owning fields may still allocate.
+  Assigning while a result is live can require another input buffer.
+  Destroy the document to release its retained capacity.
+* A required field such as
+  `Field<"labels", t::Mapping<t::String, t::String>>` in a standard-layout
+  root object can reuse its entry vector across reads. The keys and values
+  are views. They expire on reset even when the entry storage is reused.
+  Moving the vector out transfers its capacity to the caller.
+* When writing a dynamic document in the same format, HOSQ can use the
+  input length to reserve space in an empty output string. Edits can make
+  the output larger. Call `output.clear()` before the next write to reuse
+  its capacity.
+* For YAML, the default reader can build a `Document<>` directly in the
+  node buffer. It decodes simple escapes in place after validating the
+  document. Folded text can reuse the DOM byte arena. Tags, aliases and
+  duplicate-key checks use an intermediate event stream and may allocate
+  even after `reset()`.
+
+## Move a string
+
+For `Document<User>` or `Document<>`, call
+`input.reserve(payload_size + Doc::padding_bytes)` before filling the string,
+where `Doc` is your document type. Keep `input.size()` equal to the payload
+length. Then `doc.assign(std::move(input))` can append the padding without
+growing the buffer. Calling `reserve` after filling it can itself reallocate.
+See the [worked example](document.html#move-input).
+
+## Reuse a document and output string
+
+Keep both objects outside the loop. Finish using the current views before
+calling `reset()` and consume the output before the next `clear()`.
+
+```cpp
+#include <array>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#include <hosq/document.hh>
+#include <hosq/format/json/reader.hh>
+#include <hosq/format/json/writer.hh>
+
+namespace t = hosq::types;
+
+struct Menu {
+  hosq::Field<"labels", t::Mapping<t::String, t::String>> labels;
+};
+
+int main() {
+  constexpr std::array<std::string_view, 2> inputs{
+      R"({"labels":{"save":"Save"}})", R"({"labels":{"save":"Enregistrer"}})"};
+  hosq::Document<Menu> doc;
+  std::string output;
+  for (auto input : inputs) {
+    doc.reset();
+    doc.assign(input);
+    if (hosq::parse<hosq::json::Reader<>>(doc)) return 1;
+    output.clear();
+    if (hosq::dump<hosq::json::Writer<>>(doc, output)) return 1;
+    std::cout << output << '\n';
+  }
+}
+```
+
+### FlexBuffers writer storage
+
+Keep the document and output string between calls. Use `output.clear()` to
+keep the string’s capacity, then call
+`hosq::dump<hosq::flexbuffers::Writer<>>(doc, output)`. Passing `*doc` or
+`doc.view()` gives the writer only the value.
+
+Both typed documents and `Document<>` keep temporary storage for pending
+values and sorting map keys across writes and resets. Larger inputs or
+edits can require more space. Destroying the document releases its retained
+storage. The
+[allocation tables](https://gen740.github.io/hosq-bench/#heap) show calls and
+requested bytes for first and repeated writes.
 
 ## Borrow a JSON buffer
 

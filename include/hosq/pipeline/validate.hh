@@ -311,12 +311,10 @@ auto Utf8Impl::operator()(T&& value, Context& ctx) const -> decltype(auto) {
     const std::string_view bytes = value;
     using R = typename Context::reader_type;
     const auto invalid = [&]() -> auto {
-      if constexpr (ReaderTraits<R>::format == Format::cbor ||
-                    ReaderTraits<R>::format == Format::msgpack) {
+      if constexpr (requires { requires reader_traits_t<R>::prefer_binary_utf8; })
         return hosq::detail::invalid_binary_utf8_offset(bytes);
-      } else {
+      else
         return hosq::detail::invalid_utf8_offset(bytes);
-      }
     }();
     if (invalid != bytes.size())
       ::hosq::detail::report_reader_error(

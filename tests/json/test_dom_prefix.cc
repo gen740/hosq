@@ -3,6 +3,7 @@
 #include <string>
 #include <string_view>
 
+#include "../support/json_tokens.hh"
 #include "hosq/format/json/reader.hh"
 #include "hosq/hosq.hh"
 
@@ -59,6 +60,46 @@ TEST(JsonDomLiteral, CompleteSpellingInRecordsAndAtEndOfInput) {
       EXPECT_TRUE(read(doc, row)) << bad;
       EXPECT_TRUE(read(doc, last)) << bad;
     }
+  }
+}
+
+TEST(JsonDomNumber, ShortFractionsRequireACompleteToken) {
+  using namespace hosq;
+  const std::string input = R"({"samples":[-7.0,0.25,-0.125,1.23e2,1.2345,123456789012.375,)"
+                            R"(1234567890123.125,0.000001,2.5 ],"tail":[true,{"a":1}]})";
+  Dom expected;
+  ASSERT_FALSE(hosq::detail::parse_value<test::JsonTokens>(expected, std::string_view(input)));
+  Document<> doc;
+  doc.assign(input);
+  ASSERT_FALSE(parse<NoJitReader>(doc));
+  EXPECT_EQ(*doc, expected);
+  auto wire = input;
+  Dom borrowed;
+  ASSERT_FALSE(hosq::detail::parse_value<NoJitReader>(borrowed, wire.data(), wire.size()));
+  EXPECT_EQ(borrowed, expected);
+  for (auto invalid : {"[1.,0]", "[1.2x,0]", "[1.23e,0]", "[1.234e+,0]"}) {
+    doc.assign(invalid);
+    EXPECT_TRUE(parse<NoJitReader>(doc));
+  }
+}
+
+TEST(JsonDomRecord, MixedArrayResumesAfterSpeculativeSlabGrowth) {
+  using namespace hosq;
+  // The third row looks like a numeric array until after several slab
+  // expansions. Resuming it must preserve both the row and parent links.
+  std::string wire = R"({"rows":[{"v":[1],"n":1},{"v":[2],"n":2},{"v":[)";
+  for (int i = 0; i < 256; ++i) wire += "3,";
+  wire += R"({"tail":[]},false],"n":3},{"n":4,"v":[]}],"after":[{},5]})";
+  Dom expected;
+  ASSERT_FALSE(hosq::detail::parse_value<test::JsonTokens>(expected, std::string_view(wire)));
+  for (bool borrow : {false, true}) {
+    auto input = wire;
+    Dom actual{16};
+    ASSERT_FALSE(borrow ? hosq::detail::parse_value<NoJitReader>(actual, input.data(), input.size())
+                        : hosq::detail::parse_value<NoJitReader>(actual, std::string_view(input)));
+    EXPECT_EQ(actual, expected);
+    actual.compact();
+    EXPECT_EQ(actual, expected);
   }
 }
 

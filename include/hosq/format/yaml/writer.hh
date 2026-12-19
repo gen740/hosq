@@ -21,6 +21,7 @@
 #include "hosq/detail/conversion/decimal/integer.hh"
 #include "hosq/detail/conversion/decimal/short_real.hh"
 #include "hosq/detail/conversion/quoted_string.hh"
+#include "hosq/detail/direct_output.hh"
 #include "hosq/detail/record_reserve.hh"
 #include "hosq/detail/semantic_record_writer.hh"
 #include "hosq/detail/semantic_writer.hh"
@@ -136,10 +137,11 @@ class Writer : public ::hosq::detail::SemanticWriter<Writer<Config, MaxOutput>, 
   template <class F>
   static consteval auto supports_native_record_field() -> bool;
 
-  // The caller reserves at least 32 bytes. A fixed-width store avoids a
+  // Includes the newline and up to 31 spaces. Reserve at least 32 bytes.
+  // A fixed-width store avoids a
   // variable-length memcpy for each member and sequence item; surplus spaces
   // are immediately overwritten or lie beyond the committed suffix.
-  static HOSQ_ALWAYS_INLINE auto write_indent(char* cur, std::size_t indent) -> char*;
+  static HOSQ_ALWAYS_INLINE auto write_line_prefix(char* cur, std::size_t indent) -> char*;
 
   template <class T>
   static HOSQ_ALWAYS_INLINE auto append_record_value(char* cur, const char* end, std::size_t indent,
@@ -188,6 +190,22 @@ namespace hosq {
 
 template <auto D, std::size_t O>
 struct WriterTraits<yaml::Writer<D, O>> {
+  template <class T>
+  static constexpr auto document_size_hint(std::size_t n, const T& value) noexcept -> std::size_t {
+    if constexpr (O != std::numeric_limits<std::size_t>::max()) return 0;
+    if constexpr (std::same_as<T, Dom>) {
+      // Long text needs little additional indentation per source byte.
+      const auto count = ::hosq::detail::DomInternalAccess::nodes(value.view()).size();
+      return n + std::min(count, n / 16) * 4 + 256;
+    }
+    // A block-style writer expands nested sequences and compact keys.
+    if constexpr (::hosq::detail::ObjectSchemaT<T>) {
+      using Fields = decltype(::hosq::detail::as_tuple(std::declval<const T&>()));
+      if constexpr (std::tuple_size_v<Fields> == 1) return n + n / 32 + 256;
+    }
+    return n + n / 4 + 256;
+  }
+
   template <class T>
   static auto try_encode_document(yaml::Writer<D, O>& w, const T& value) -> bool {
     return w.try_stage_document(value);
@@ -271,7 +289,7 @@ auto Writer<Config, MaxOutput>::stage_object(char* cur, const char* end, std::si
     constexpr auto key = F::key_literal.view();
     if constexpr (!is_safe_plain_key(key)) return false;
     if (static_cast<std::size_t>(end - cur) < 64 + key.size()) return false;
-    cur = write_indent(cur, indent);
+    cur = write_line_prefix(cur, indent);
     cur = std::copy_n(key.data(), key.size(), cur);
     *cur++ = ':';
     if constexpr (::hosq::detail::ObjectSchemaT<V>) {
@@ -280,7 +298,7 @@ auto Writer<Config, MaxOutput>::stage_object(char* cur, const char* end, std::si
       if ((*field).empty()) cur = std::copy_n(" []", 3, cur);
       for (auto text : *field) {
         if (end - cur < 64) return false;
-        cur = write_indent(cur, indent + 2);
+        cur = write_line_prefix(cur, indent + 2);
         *cur++ = '-';
         cur = append_record_value(cur, end, indent + 2, text);
         if (!cur) return false;
@@ -312,7 +330,7 @@ void Writer<Config, MaxOutput>::write_records(std::span<const Row> rows) {
   if (!::hosq::detail::encode_token(*this, TokenType::ArrayBegin)) return;
   if constexpr (options.indent_width == 2 && valid &&
                 MaxOutput == std::numeric_limits<std::size_t>::max()) {
-    if (::hosq::detail::record_encode::starts_with_long_text(rows))
+    if (rows.size() >= 128 || ::hosq::detail::record_encode::starts_with_long_text(rows))
       ::hosq::detail::record_encode::reserve_record_hint(this->output_, rows,
                                                          6 + frames_[depth_ - 1].indent);
   }
@@ -376,7 +394,7 @@ template <auto Config, std::size_t MaxOutput>
   for (const auto& [k, v] : value.entries()) {
     const auto room = static_cast<std::size_t>(end - cur);
     if (room < 64 || k.size() > room - 64 || !is_safe_plain_key(k)) return false;
-    cur = write_indent(cur, indent);
+    cur = write_line_prefix(cur, indent);
     cur = std::copy_n(k.data(), k.size(), cur);
     *cur++ = ':';
     cur = append_record_value(cur, end, indent, v);
@@ -668,7 +686,7 @@ HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::append_record_batch(
       for (const Row& row : rows) {
         if (end - committed < 64) break;
         auto* cur = committed;
-        if (newline || count) cur = write_indent(cur, frame.indent);
+        if (newline || count) cur = write_line_prefix(cur, frame.indent);
         *cur++ = '-';
         const auto* start_fields = cur;
         cur = append_record_fields(cur, end, frame.indent + 2, row, fields);
@@ -709,7 +727,7 @@ consteval auto Writer<Config, MaxOutput>::supports_native_record_field() -> bool
 }
 
 template <auto Config, std::size_t MaxOutput>
-HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::write_indent(char* cur, std::size_t indent)
+HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::write_line_prefix(char* cur, std::size_t indent)
     -> char* {
   static constexpr std::string_view prefix = "\n                                ";
   std::memcpy(cur, prefix.data(), 32);
@@ -752,7 +770,7 @@ HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::append_record_value(char* cur
     const auto bound = indent + 2 + 4 + 32;
     if (v.size() > static_cast<std::size_t>(end - cur) / bound) return nullptr;
     for (const auto x : v) {
-      cur = write_indent(cur, indent + 2);
+      cur = write_line_prefix(cur, indent + 2);
       *cur++ = '-';
       *cur++ = ' ';
       if constexpr (std::integral<typename T::value_type>)
@@ -774,7 +792,7 @@ HOSQ_ALWAYS_INLINE auto Writer<Config, MaxOutput>::append_record_member(char* cu
     if (!(*f).has_value()) return cur;
   constexpr auto key = Field::key_literal.view();
   if (static_cast<std::size_t>(end - cur) < 64 + key.size()) return nullptr;
-  cur = write_indent(cur, indent);
+  cur = write_line_prefix(cur, indent);
   cur = std::copy_n(key.data(), key.size(), cur);
   *cur++ = ':';
   return append_record_value(cur, end, indent, *f);
@@ -1027,37 +1045,15 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
 
   const std::size_t start = this->output_.size();
 
-  struct DomBuf {
-    std::string* out;
-    char* cur;
-    char* end;
+  struct DomBuf : ::hosq::detail::DirectOutput {
+    using DirectOutput::DirectOutput;
 
-    void grow(std::size_t need) {
-      const auto used = static_cast<std::size_t>(cur - out->data());
-      std::size_t next = out->size() * 2;
-      if (next < used + need) next = used + need + 256;
-#if defined(__cpp_lib_string_resize_and_overwrite) && \
-    __cpp_lib_string_resize_and_overwrite >= 202110L
-      out->resize_and_overwrite(next,
-                                [](char*, std::size_t n) noexcept -> std::size_t { return n; });
-#else
-      out->resize(next);
-#endif
-      cur = out->data() + used;
-      end = out->data() + out->size();
-    }
-
-    void ensure(std::size_t n) {
-      if (std::cmp_less(end - cur, n)) [[unlikely]]
-        grow(n);
-    }
-
-    void put_indent(std::size_t spaces) {
-      if (spaces == 0) return;
-      ensure(spaces + 32);
-      if (spaces <= 32) {
-        cur = Writer::write_indent(cur, spaces);
+    void begin_line(std::size_t spaces, std::size_t extra = 0) {
+      ensure(std::max<std::size_t>(32, 1 + spaces + extra));
+      if (spaces < 32) {
+        cur = Writer::write_line_prefix(cur, spaces);
       } else {
+        *cur++ = '\n';
         std::memset(cur, ' ', spaces);
         cur += spaces;
       }
@@ -1199,17 +1195,7 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
     }
   };
 
-  const std::size_t initial =
-      std::max(start + arena.size() + nodes.size() * 8 + 64, this->output_.capacity());
-#if defined(__cpp_lib_string_resize_and_overwrite) && \
-    __cpp_lib_string_resize_and_overwrite >= 202110L
-  this->output_.resize_and_overwrite(initial,
-                                     [](char*, std::size_t n) noexcept -> std::size_t { return n; });
-#else
-  this->output_.resize(initial);
-#endif
-  DomBuf buf{&this->output_, this->output_.data() + start,
-             this->output_.data() + this->output_.size()};
+  DomBuf buf{this->output_, start + arena.size() + nodes.size() * 8 + 64};
 
   auto emit_scalar = [&](const ::hosq::detail::DomNode& n) -> bool {
     switch (n.kind) {
@@ -1269,9 +1255,7 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
         const auto& value = nodes[pos];
         if (indent <= 30 && (i > 0 || cur_depth > 0) &&
             (value.kind == DomKind::Int64 || value.kind == DomKind::Double)) {
-          buf.ensure(indent + 36);
-          *buf.cur++ = '\n';
-          if (indent) buf.cur = Writer::write_indent(buf.cur, indent);
+          buf.begin_line(indent, 35);
           *buf.cur++ = '-';
           *buf.cur++ = ' ';
           if (value.kind == DomKind::Int64)
@@ -1281,11 +1265,7 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
             buf.cur = format_real(buf.cur, std::bit_cast<double>(value.bits()));
           continue;
         }
-        if (i > 0 || cur_depth > 0) {
-          buf.ensure(1);
-          *buf.cur++ = '\n';
-          buf.put_indent(indent);
-        }
+        if (i > 0 || cur_depth > 0) buf.begin_line(indent);
         const auto& elem = nodes[pos];
         if (elem.kind == DomKind::Array || elem.kind == DomKind::Object) {
           buf.ensure(1);
@@ -1314,11 +1294,7 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
       }
       for (std::uint32_t k = ::hosq::detail::dom_first_child(n), i = 0;
            k != ::hosq::detail::kDomNullIdx; ++i) {
-        if (i > 0 || cur_depth > 0) {
-          buf.ensure(1);
-          *buf.cur++ = '\n';
-          buf.put_indent(indent);
-        }
+        if (i > 0 || cur_depth > 0) buf.begin_line(indent);
         const std::uint32_t v = nodes[k].next_sibling;
         if (nodes[k].kind != DomKind::String) [[unlikely]]
           return false;
@@ -1346,11 +1322,8 @@ inline auto Writer<Config, MaxOutput>::write_dom(DomView dom) -> bool {
     return emit_scalar(n);
   };
 
-  if (!emit(emit, ::hosq::detail::DomInternalAccess::root(dom), 0, 0)) {
-    this->output_.resize(start);
+  if (!buf.finish(emit(emit, ::hosq::detail::DomInternalAccess::root(dom), 0, 0)))
     return ::hosq::detail::encode_dom_node(dom, *this);
-  }
-  this->output_.resize(static_cast<std::size_t>(buf.cur - this->output_.data()));
   root_ = true;
   return true;
 }

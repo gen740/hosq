@@ -91,6 +91,31 @@ TEST(DocumentOwner, MutableValuesAndDomProjection) {
   EXPECT_FALSE(other);
 }
 
+TEST(DocumentOwner, WrongReaderConsumesOnlyThePendingInputAndAllowsReuse) {
+  constexpr auto input = R"({"name":"Alice","id":7})";
+  hosq::Document<> dom;
+  dom.assign(input);
+  ASSERT_FALSE(hosq::parse<R>(dom));
+
+  hosq::Document<User> user;
+  user.assign(input);
+  EXPECT_EQ(hosq::parse<hosq::DomReader>(user).code, hosq::ErrorCode::invalid_state);
+  EXPECT_FALSE(user);
+  EXPECT_EQ(hosq::parse<R>(user).code, hosq::ErrorCode::invalid_state);
+
+  user.assign(dom.view());
+  EXPECT_EQ(hosq::parse<R>(user).code, hosq::ErrorCode::invalid_state);
+  EXPECT_FALSE(user);
+  EXPECT_EQ(hosq::parse<hosq::DomReader>(user).code, hosq::ErrorCode::invalid_state);
+
+  user.assign(dom.view());
+  ASSERT_FALSE(hosq::parse<hosq::DomReader>(user));
+  EXPECT_EQ(*user->name, "Alice");
+  user.assign(std::string(input));
+  ASSERT_FALSE(hosq::parse<R>(user));
+  EXPECT_EQ(*user->id, 7);
+}
+
 TEST(DocumentOwner, CliUsesTheSameEntry) {
   hosq::Document<User> d;
   const std::array args = {"tool", "--id", "17", "--name", "two words"};
@@ -182,6 +207,51 @@ TEST(DocumentOwner, EmbeddedDom) {
   d.assign(R"({"part":{"id":7}})");
   ASSERT_FALSE(hosq::parse<R>(d));
   EXPECT_EQ(d->part->view()["id"], 7);
+}
+
+TEST(DocumentOwner, SmallDomGrowthAndReuse) {
+  hosq::Document<> doc;
+  doc.assign(R"({"name":"a\nb","items":[1,2]})");
+  ASSERT_FALSE(hosq::parse<R>(doc));
+  auto view = doc.view();
+  auto moved = std::move(doc);
+  EXPECT_EQ(view["name"], "a\nb");
+  auto capacity = moved->node_capacity();
+  ASSERT_GT(capacity, 0u);
+  for (std::size_t i = 0; i < capacity; ++i) (*moved)["items"].push_back(3);
+  EXPECT_GT(moved->node_capacity(), capacity);
+  EXPECT_EQ(moved.view()["items"].size(), capacity + 2);
+  EXPECT_EQ(moved.view()["name"], "a\nb");
+  auto grown = moved->node_capacity();
+  moved.reset();
+  moved.assign("[true]");
+  ASSERT_FALSE(hosq::parse<R>(moved));
+  EXPECT_EQ(moved.view()[0], true);
+  EXPECT_GE(moved->node_capacity(), grown);
+}
+
+TEST(DocumentOwner, SmallDomMovedOutAndReplaced) {
+  hosq::Dom detached;
+  {
+    hosq::Document<> doc;
+    doc.assign("[1,2]");
+    ASSERT_FALSE(hosq::parse<R>(doc));
+    detached = std::move(*doc);
+    doc.assign("[3]");
+    ASSERT_FALSE(hosq::parse<R>(doc));
+    EXPECT_EQ(doc.view()[0], 3);
+  }
+  EXPECT_EQ(detached.view()[0], 1);
+  detached.push_back(4);
+  EXPECT_EQ(detached.view()[2], 4);
+
+  hosq::Document<> doc;
+  doc.assign(R"({"name":"a\nb"})");
+  ASSERT_FALSE(hosq::parse<R>(doc));
+  doc->compact();
+  detached = std::move(*doc);
+  doc = {};
+  EXPECT_EQ(detached.view()["name"], "a\nb");
 }
 
 TEST(DocumentOwner, SmallStagingAndLiveViews) {

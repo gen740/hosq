@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <tuple>
+#include <utility>
 
 #include "hosq/detail/conversion/utf8.hh"
 #include "hosq/detail/conversion/wire_integer.hh"
@@ -15,7 +17,7 @@ namespace hosq::detail::binary_record {
 // suffix without advancing writer state.
 template <class W>
 struct Cursor {
-  static constexpr bool is_cbor = WriterTraits<W>::format == Format::cbor;
+  using Wire = typename W::RecordWire;
 
 #if defined(__cpp_lib_string_resize_and_overwrite) && \
     ((defined(__aarch64__) && defined(__ARM_NEON)) || HOSQ_X86_AVX2_AVAILABLE)
@@ -148,24 +150,10 @@ struct Cursor {
   };
 
   static HOSQ_ALWAYS_INLINE auto try_write_definite_array_header(W& w, std::size_t count) -> bool {
-    if (count <= (is_cbor ? 23u : 15u)) return false;
-    if constexpr (!is_cbor) {
-      if (count > 0xffffffffULL || (w.depth_ > 1 && w.frames_[w.depth_ - 2].count == 0xffffffffULL))
-        return false;
-    }
+    if (count <= Wire::small_array_max || !Wire::can_patch_array(w, count)) return false;
     std::array<char, 9> header{};
-    std::size_t size{};
-    if constexpr (is_cbor) {
-      size = W::encode_head(header.data(), 4, count);
-    } else if (count <= 0xffffu) {
-      header[0] = static_cast<char>(0xdc);
-      wire_integer::store_be(header.data() + 1, static_cast<std::uint16_t>(count));
-      size = 3;
-    } else {
-      header[0] = static_cast<char>(0xdd);
-      wire_integer::store_be(header.data() + 1, static_cast<std::uint32_t>(count));
-      size = 5;
-    }
+    const auto* end = Wire::append_array_header(header.data(), count);
+    const auto size = static_cast<std::size_t>(end - header.data());
     w.buf_[w.buf_len_ - 1] = header[0];
     (void)w.put_bytes(header.data() + 1, size - 1);
     return true;
@@ -182,15 +170,11 @@ struct Cursor {
       std::memcpy(w.buf_.data(), w.output_.data() + start.output_size, start.buffered - 1);
       w.output_.resize(start.output_size);
     }
-    const auto marker = static_cast<char>(is_cbor ? 0x80 : 0x90);
-    w.buf_[start.buffered - 1] = marker;
+    w.buf_[start.buffered - 1] = static_cast<char>(Wire::array_marker);
     w.buf_len_ = start.buffered;
     w.depth_ = start.depth;
     const auto header = start.output_size + start.buffered - 1;
-    if constexpr (is_cbor)
-      w.frames_[start.depth - 1] = {false, 0, header};
-    else
-      w.frames_[start.depth - 1] = {false, true, 0, header};
+    w.frames_[start.depth - 1] = Wire::array_frame(header);
     WriterErrorAccess<W>::discard_speculative_error(w);
     // Replay through the ordinary row encoder. Another speculative batch
     // can flush at a different byte boundary before a later invalid row.
@@ -240,14 +224,8 @@ struct Cursor {
       -> bool {
     for (std::size_t i = 0; i < rows.size(); ++i) {
       auto& parent = w.frames_[w.depth_ - 1];
-      auto& count = [&]() -> auto& {
-        if constexpr (is_cbor)
-          return parent.items;
-        else
-          return parent.count;
-      }();
-      if (MaxDepth - w.depth_ >= 2 && (is_cbor || count < 0xffffffffULL) &&
-          w.buf_len_ < w.buf_.size()) {
+      auto& count = Wire::array_count(parent);
+      if (MaxDepth - w.depth_ >= 2 && Wire::can_append(count) && w.buf_len_ < w.buf_.size()) {
 #if defined(__cpp_lib_string_resize_and_overwrite) && \
     ((defined(__aarch64__) && defined(__ARM_NEON)) || HOSQ_X86_AVX2_AVAILABLE)
         if (allow_direct && has_long_text(rows[i])) [[unlikely]] {
@@ -278,31 +256,23 @@ struct Cursor {
     if constexpr (::hosq::detail::is_specialization_v<T, std::optional>) {
       return v ? append_record_value<Direct>(out, end, *v) : nullptr;
     } else if constexpr (std::same_as<T, bool>) {
-      *out++ = static_cast<char>((is_cbor ? 0xf4 : 0xc2) + unsigned(v));
+      *out++ = static_cast<char>(Wire::false_marker + unsigned(v));
     } else if constexpr (std::integral<T> && sizeof(T) <= 8) {
       out += W::encode_int9(out, v);
     } else if constexpr (std::same_as<T, float>) {
-      *out++ = static_cast<char>(is_cbor ? 0xfa : 0xca);
+      *out++ = static_cast<char>(Wire::float_marker);
       wire_integer::store_be(out, std::bit_cast<std::uint32_t>(v));
       out += 4;
     } else if constexpr (std::same_as<T, double>) {
-      *out++ = static_cast<char>(is_cbor ? 0xfb : 0xcb);
+      *out++ = static_cast<char>(Wire::double_marker);
       wire_integer::store_be(out, std::bit_cast<std::uint64_t>(v));
       out += 8;
     } else if constexpr (std::same_as<T, std::string>) {
       if (v.size() > 65535 || v.size() + 3 > static_cast<std::size_t>(end - out)) return nullptr;
-      if constexpr (is_cbor)
-        out += W::encode_head(out, 3, v.size());
-      else if (v.size() <= 31)
-        *out++ = static_cast<char>(0xa0 + v.size());
-      else if (v.size() <= 255) {
-        *out++ = static_cast<char>(0xd9);
-        *out++ = static_cast<char>(v.size());
-      } else {
-        *out++ = static_cast<char>(0xda);
-        wire_integer::store_be(out, static_cast<std::uint16_t>(v.size()));
-        out += 2;
-      }
+      if (v.size() <= Wire::small_text_max)
+        *out++ = static_cast<char>(Wire::text_marker + v.size());
+      else
+        out = Wire::append_text_header(out, v.size());
       if constexpr (!W::options.check_utf8) {
         std::ranges::copy(v, out);
         return out + v.size();
@@ -339,15 +309,10 @@ struct Cursor {
       using Item = typename T::value_type;
       if (v.size() > 65535 || v.size() > (static_cast<std::size_t>(end - out) - 3) / 9)
         return nullptr;
-      if constexpr (is_cbor)
-        out += W::encode_head(out, 4, v.size());
-      else if (v.size() <= 15)
-        *out++ = static_cast<char>(0x90 + v.size());
-      else {
-        *out++ = static_cast<char>(0xdc);
-        wire_integer::store_be(out, static_cast<std::uint16_t>(v.size()));
-        out += 2;
-      }
+      if (v.size() <= Wire::small_array_max)
+        *out++ = static_cast<char>(Wire::array_marker + v.size());
+      else
+        out = Wire::append_array_header(out, v.size());
       for (Item x : v) out = append_record_value<Direct>(out, end, x);
     } else
       return nullptr;
@@ -361,11 +326,11 @@ struct Cursor {
     if constexpr (::hosq::detail::IsOmitAbsentField<F>::value)
       if (!(*f).has_value()) return true;
     constexpr auto key = F::key_literal.view();
-    if constexpr (key.size() > (is_cbor ? 23 : 31) ||
+    if constexpr (key.size() > Wire::small_text_max ||
                   (W::options.check_utf8 && ::hosq::detail::invalid_utf8_offset(key) != key.size()))
       return false;
     if (static_cast<std::size_t>(end - out) < 1 + key.size() + 9) return false;
-    *out++ = static_cast<char>((is_cbor ? 0x60 : 0xa0) + key.size());
+    *out++ = static_cast<char>(Wire::text_marker + key.size());
     std::memcpy(out, key.data(), key.size());
     out += key.size();
     out = append_record_value<Direct>(out, end, *f);
@@ -377,14 +342,15 @@ struct Cursor {
   static HOSQ_ALWAYS_INLINE auto append_record(char* start, const char* end, const Row& row)
       -> char* {
     auto fields = ::hosq::detail::as_tuple(row);
-    if constexpr (std::tuple_size_v<decltype(fields)> > (is_cbor ? 23 : 15)) return nullptr;
+    if constexpr (std::tuple_size_v<decltype(fields)> > Wire::small_map_max) return nullptr;
     auto* out = start + 1;
     unsigned count = 0;
-    if (!std::apply([&](const auto&... f)
-                        -> auto { return (append_record_field<Direct>(out, end, count, f) && ...); },
-                    fields))
-      return nullptr;
-    *start = static_cast<char>((is_cbor ? 0xa0 : 0x80) + count);
+    const bool complete = [&]<std::size_t... I>(std::index_sequence<I...>)
+                              HOSQ_ALWAYS_INLINE_ATTR -> bool {
+      return (append_record_field<Direct>(out, end, count, std::get<I>(fields)) && ...);
+    }(std::make_index_sequence<std::tuple_size_v<decltype(fields)>>{});
+    if (!complete) return nullptr;
+    *start = static_cast<char>(Wire::map_marker + count);
     return out;
   }
 };

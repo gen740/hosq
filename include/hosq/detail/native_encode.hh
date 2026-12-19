@@ -1,11 +1,6 @@
 #pragma once
 
-#include <array>
-#include <charconv>
-#include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <limits>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -16,10 +11,9 @@
 #include "hosq/bytes_view.hh"
 #include "hosq/detail/byte_data.hh"
 #include "hosq/detail/compiler.hh"
-#include "hosq/detail/conversion/decimal/real.hh"
-#include "hosq/detail/conversion/utf8.hh"
 #include "hosq/detail/type_traits.hh"
 #include "hosq/extended_value_types.hh"
+#include "hosq/format/json/detail/token_output.hh"
 #include "hosq/fwd.hh"
 #include "hosq/map.hh"
 #include "hosq/mapping_value.hh"
@@ -30,77 +24,9 @@
 namespace hosq::detail {
 
 template <class W>
-auto encode_error(W& writer, ErrorCode code, std::string_view why) -> bool {
-  report_writer_error(writer, {code, writer.output().size(), why});
-  return false;
-}
-
-template <class W>
 auto encode_token(W& writer, TokenType type) -> bool {
   (void)writer.write({0, type, 0});
   return ::hosq::detail::writer_error(writer).is_ok();
-}
-
-// Legacy JSON writers accept encoded bytes through WriteRequest. This fallback
-// leaves encode::number/boolean/string_view and custom pipelines unchanged.
-template <class W>
-auto encode_json_scalar(W& writer, std::string_view value, bool string) -> bool {
-  const auto buffer = writer.write(
-      {value.size(), TokenType::Scalar,
-       static_cast<std::uint8_t>(string ? JsonTokenContext::string : JsonTokenContext::literal)});
-  if (::hosq::detail::writer_error(writer)) return false;
-  if (!value.empty()) std::memcpy(buffer.data(), value.data(), value.size());
-  return writer.commit(value.size());
-}
-
-// A formatted literal is backed by the conversion buffer or a string literal.
-template <class W>
-auto encode_json_literal(W& writer, std::string_view text) -> bool {
-  if constexpr (requires { writer_traits_t<W>::write_literal(writer, text); })
-    return writer_traits_t<W>::write_literal(writer, text);
-  else
-    return encode_json_scalar(writer, text, false);
-}
-
-inline auto escaped_string_body(std::string_view value) -> std::string {
-  static constexpr std::string_view hex = "0123456789abcdef";
-  std::string out;
-  out.reserve(value.size());
-  for (unsigned char c : value) {
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\b':
-        out += "\\b";
-        break;
-      case '\f':
-        out += "\\f";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c < 0x20 || c == 0x7f) {
-          out += "\\u00";
-          out.push_back(hex[c >> 4]);
-          out.push_back(hex[c & 0x0f]);
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  return out;
 }
 
 template <class T, class W>
@@ -121,13 +47,13 @@ HOSQ_ALWAYS_INLINE auto encode_native_value(const T& value, W& writer) -> bool {
   } else if constexpr (std::same_as<V, std::nullptr_t>) {
     if constexpr (requires { writer.write_null(); })
       return writer.write_null();
-    else if constexpr (writer_traits_t<W>::format == Format::json)
-      return encode_json_literal(writer, "null");
+    else if constexpr (requires { ::hosq::detail::write_token_scalar(writer, value); })
+      return ::hosq::detail::write_token_scalar(writer, value);
   } else if constexpr (std::same_as<V, bool>) {
     if constexpr (requires { writer.write_boolean(value); })
       return writer.write_boolean(value);
-    else if constexpr (writer_traits_t<W>::format == Format::json)
-      return encode_json_literal(writer, value ? "true" : "false");
+    else if constexpr (requires { ::hosq::detail::write_token_scalar(writer, value); })
+      return ::hosq::detail::write_token_scalar(writer, value);
   } else if constexpr (is_extended_value<V>) {
     if constexpr (requires { writer.write_semantic(value); }) return writer.write_semantic(value);
     return encode_error(writer, ErrorCode::unsupported_type,
@@ -145,35 +71,8 @@ HOSQ_ALWAYS_INLINE auto encode_native_value(const T& value, W& writer) -> bool {
   } else if constexpr (std::integral<V> || std::floating_point<V>) {
     if constexpr (requires { writer.write_number(value); })
       return writer.write_number(value);
-    else if constexpr (writer_traits_t<W>::format == Format::json) {
-      if constexpr (std::floating_point<V>) {
-        if (!std::isfinite(value))
-          return encode_error(writer, ErrorCode::unsupported_type, "JSON has no non-finite numbers");
-        if (value < -std::numeric_limits<double>::max() ||
-            value > std::numeric_limits<double>::max())
-          return encode_error(writer, ErrorCode::out_of_range,
-                              "floating value exceeds binary64 range");
-        if constexpr (std::numeric_limits<V>::digits > std::numeric_limits<double>::digits)
-          if (static_cast<V>(static_cast<double>(value)) != value)
-            return encode_error(writer, ErrorCode::out_of_range,
-                                "floating value is not representable as binary64");
-      }
-      // Leave room for the real-number suffix when to_chars emits an integer.
-      std::array<char, 130> buffer{};
-      const auto result = [&]() -> auto {
-        // Common floating schemas decode JSON's numeric value as binary64.
-        // Promote float before formatting to retain its exact value there.
-        if constexpr (std::floating_point<V>)
-          return ::hosq::detail::format_real(buffer.data(), buffer.data() + buffer.size() - 2,
-                                             static_cast<double>(value));
-        else
-          return std::to_chars(buffer.data(), buffer.data() + buffer.size() - 2, value);
-      }();
-      if (result.ec != std::errc{})
-        return encode_error(writer, ErrorCode::conversion_error, "cannot format number");
-      return encode_json_literal(
-          writer, {buffer.data(), static_cast<std::size_t>(result.ptr - buffer.data())});
-    }
+    else if constexpr (requires { ::hosq::detail::write_token_scalar(writer, value); })
+      return ::hosq::detail::write_token_scalar(writer, value);
   } else if constexpr (std::convertible_to<const T&, std::string_view>) {
     if constexpr (std::is_pointer_v<V>)
       if (!value)
@@ -184,12 +83,8 @@ HOSQ_ALWAYS_INLINE auto encode_native_value(const T& value, W& writer) -> bool {
       return writer.write_string(text);
     else if constexpr (requires { writer_traits_t<W>::write_string(writer, text); })
       return writer_traits_t<W>::write_string(writer, text);
-    else if constexpr (writer_traits_t<W>::format == Format::json) {
-      if (invalid_utf8_offset(text) != text.size())
-        return encode_error(writer, ErrorCode::invalid_utf8, "string must be valid UTF-8");
-      const auto escaped = escaped_string_body(text);
-      return encode_json_scalar(writer, escaped, true);
-    }
+    else if constexpr (requires { ::hosq::detail::write_token_scalar(writer, text); })
+      return ::hosq::detail::write_token_scalar(writer, text);
   } else if constexpr (std::same_as<V, BytesView>) {
     if constexpr (requires { writer.write_binary(value); }) return writer.write_binary(value);
   } else if constexpr (IsMappingValue<V>::value) {

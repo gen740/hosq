@@ -5,6 +5,7 @@
 #include <cmath>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -20,7 +21,17 @@ using namespace hosq;
 template <json::InputPadding P = json::InputPadding::none>
 struct OrdinaryReader : json::FastReader<128, P> {};
 
-struct CustomNumberReader : OrdinaryReader<> {};
+struct CustomNumberReader : OrdinaryReader<> {
+  static inline unsigned matched = 0;
+
+  // A reader extension may accept only the original tuple of callbacks.
+  template <class... H, class Scan, bool Deferred>
+  auto match_const_key(state_type& state, std::tuple<H...>& handlers, Scan scan,
+                       std::bool_constant<Deferred> deferred) const -> bool {
+    ++matched;
+    return OrdinaryReader<>::match_const_key(state, handlers, scan, deferred);
+  }
+};
 
 }  // namespace view_specialization_test
 
@@ -233,6 +244,21 @@ TEST(ReaderViewSpecialization, CustomReaderNumberExtensionStillRuns) {
   Record<V> member;
   EXPECT_TRUE(hosq::detail::decode_into<CustomNumberReader>(member, "{\"id\":12}").is_ok());
   EXPECT_EQ(*member.id, 77);
+}
+
+TEST(ReaderViewSpecialization, CustomReaderKeepsTupleKeyHook) {
+  using V = Elem<scan::scalar | decode::detail::number<int> | store::assign, noop_encoder>;
+
+  struct Pair {
+    Entry<Key<"x">, V> x;
+    Entry<Key<"y">, V> y;
+  } pair;
+
+  CustomNumberReader::matched = 0;
+  ASSERT_TRUE(hosq::detail::decode_into<CustomNumberReader>(pair, R"({"y":1,"x":2})").is_ok());
+  EXPECT_EQ(CustomNumberReader::matched, 2u);
+  EXPECT_EQ(*pair.x, 77);
+  EXPECT_EQ(*pair.y, 77);
 }
 
 }  // namespace

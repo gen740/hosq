@@ -26,15 +26,11 @@ template <ElemT E, ReaderConcept R>
 void decode_storage(typename E::storage_type& slot, R& reader, typename R::state_type& state) {
   static_assert(RequiredElemT<E>, "matching pipelines require a variant candidate");
   using Context = DecodeContext<typename E::storage_type, R, TryPhase::first>;
-  using Decoder = StoredDecoder<typename E::decoder_type>;
   Context ctx{slot, reader, state};
   // A custom step may produce a match only for this concrete reader.
-  using ActiveContext =
-      std::conditional_t<E::template decoder_const_invokable<Context>, const Context, Context>;
-  ActiveContext& active = ctx;
-  static_assert(std::same_as<decltype(Decoder::invoke(active)), void>,
+  static_assert(std::same_as<decltype(invoke_stored_decoder<E>(ctx)), void>,
                 "matching pipelines require a variant candidate");
-  Decoder::invoke(active);
+  invoke_stored_decoder<E>(ctx);
 }
 
 template <ElemT E, ReaderConcept R>

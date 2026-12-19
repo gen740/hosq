@@ -7,6 +7,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "hosq/detail/encode_fwd.hh"
 #include "hosq/detail/input_view.hh"
@@ -14,22 +15,6 @@
 #include "hosq/writer_base.hh"
 
 namespace hosq::detail::record_encode {
-
-template <class P>
-struct IsValuePipeline : std::false_type {};
-
-template <auto Step>
-  requires std::same_as<std::remove_cv_t<decltype(Step)>, encode::detail::ValueImpl>
-struct IsValuePipeline<Pipeline<Step>> : std::true_type {};
-
-template <class P>
-concept ValuePipelineT = IsValuePipeline<P>::value;
-
-using ::hosq::detail::IdentityInput;
-
-template <class W, class P>
-concept DefaultPipeline =
-    std::same_as<typename ext::EncodePipeline<W, P>::default_pipeline, ext::EncodePipeline<W, P>>;
 
 template <class T>
 concept CompactNumber = (std::integral<T> && !std::same_as<T, bool> && sizeof(T) <= 8) ||
@@ -50,8 +35,7 @@ struct RecordNumberStep : std::false_type {};
 
 template <class W, class E, bool AllowReal>
   requires CompactNumber<typename E::storage_type> &&
-           (AllowReal || std::integral<typename E::storage_type>) &&
-           ValuePipelineT<typename E::encoder_type> && IdentityInput<typename E::storage_type>
+           (AllowReal || std::integral<typename E::storage_type>) && DefaultValueElement<W, E>
 struct RecordNumberStep<W, encode::detail::TypedArrayImpl<E>, AllowReal> : std::true_type {};
 
 template <class W, class E, bool AllowReal>
@@ -82,6 +66,22 @@ consteval auto is_record() -> bool {
     return []<class... F>(std::type_identity<std::tuple<F...>>) -> auto {
       return (RecordMember<W, std::remove_cvref_t<F>, AllowReal> && ...);
     }(std::type_identity<Fields>{});
+  }
+  return false;
+}
+
+// A sole vector of records can use the row writer instead of the general
+// object emitter. Each format chooses which number types its rows support.
+template <class W, class T, bool AllowReal>
+consteval auto is_single_record_array() -> bool {
+  if constexpr (ObjectSchemaT<T>) {
+    using Fields = decltype(::hosq::detail::as_tuple(std::declval<const T&>()));
+    if constexpr (std::tuple_size_v<Fields> == 1) {
+      using Entry = std::remove_cvref_t<std::tuple_element_t<0, Fields>>;
+      using Storage = typename Entry::value_type::storage_type;
+      if constexpr (is_specialization_v<Storage, std::vector>)
+        return is_record<W, typename Storage::value_type, AllowReal>();
+    }
   }
   return false;
 }

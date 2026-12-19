@@ -1,15 +1,20 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
 
+#include "hosq/detail/document_storage.hh"
 #include "hosq/document.hh"
 #include "hosq/format/bson/reader.hh"
 #include "hosq/format/bson/writer.hh"
@@ -65,6 +70,197 @@ void round_trip() {
   std::string out;
   ASSERT_FALSE(dump<Writer>(*handle, out));
   EXPECT_EQ(out, wire);
+}
+
+TEST(DocumentViews, ArenaRewindsAfterCleanupAndKeepsEarlierBlocksStable) {
+  struct alignas(128) Aligned {
+    std::uint64_t id;
+  };
+
+  struct Counted {
+    int* live;
+
+    explicit Counted(int& count) : live(&count) { ++*live; }
+
+    Counted(const Counted& other) : Counted(*other.live) {}
+
+    Counted(Counted&& other) noexcept : Counted(*other.live) {}
+
+    auto operator=(const Counted&) -> Counted& = delete;
+    auto operator=(Counted&&) -> Counted& = delete;
+
+    ~Counted() { --*live; }
+  };
+
+  int live = 0;
+  detail::DocumentStorage storage;
+  for (std::size_t count : {32, 32, 4096, 1, 8192}) {
+    auto* first = storage.slots<Aligned>(1);
+    ASSERT_EQ(std::bit_cast<std::uintptr_t>(first) % alignof(Aligned), 0u);
+    std::construct_at(first, Aligned{42});
+    auto& items = storage.make_array<Counted>(2);
+    for (std::size_t i = 0; i < count; ++i) items.emplace_back(live);
+    EXPECT_EQ(live, static_cast<int>(count));
+    EXPECT_EQ(first->id, 42u);
+    storage.discard_decoded();
+    EXPECT_EQ(live, 0);
+  }
+}
+
+TEST(DocumentViews, DedicatedArenaBlocksPreserveTheSmallerTail) {
+  alignas(64) std::array<std::byte, 128> local{};
+  detail::DocumentStorage storage(local);
+  for (int pass = 0; pass < 3; ++pass) {
+    auto* first = storage.slots<std::uint64_t>(1);
+    std::construct_at(first, 73u);
+    auto* large = storage.slots<std::uint64_t>(65536);
+    std::construct_at(large + 65535, 96u);
+    auto* tail = storage.resource()->allocate(64, 64);
+    EXPECT_EQ(tail, local.data() + 64);
+    EXPECT_EQ(*first, 73u);
+    EXPECT_EQ(large[65535], 96u);
+    storage.discard_decoded();
+  }
+}
+
+TEST(DocumentViews, YamlEscapesSurviveMovesAndAReadAfterFailure) {
+  struct Words {
+    Field<"words", t::Array<t::String>> words;
+  };
+
+  Document<Words> doc;
+  const std::string word(4096, 'x');
+  const auto input = R"(words: ["hello\nworld", ")" + word + R"(\t!"])";
+  doc.assign(input);
+  ASSERT_FALSE(parse<yaml::Reader<>>(doc));
+  auto moved = std::move(doc);
+  EXPECT_EQ(moved->words->front(), "hello\nworld");
+  EXPECT_EQ(moved->words->back(), word + "\t!");
+  moved.reset();
+  moved.assign(R"(words: ["bad\q"])");
+  ASSERT_TRUE(parse<yaml::Reader<>>(moved));
+  EXPECT_FALSE(moved);
+  moved.assign(input);
+  ASSERT_FALSE(parse<yaml::Reader<>>(moved));
+  EXPECT_EQ(moved->words->back(), word + "\t!");
+}
+
+TEST(DocumentViews, MappingCapacityFollowsTheDocumentAndNotCopiesOrMovedOutFields) {
+  using Map = t::Mapping<t::String, t::String>;
+
+  struct Messages {
+    Field<"primary", Map> primary;
+    Field<"secondary", Map> secondary;
+  };
+
+  Document<Messages> doc;
+  doc.assign(R"({"primary":{"a":"first","b":"second"},"secondary":{"a":"other"}})");
+  ASSERT_FALSE(parse<R>(doc));
+  const auto* first = doc->primary.entries().data();
+  const auto* second = doc->secondary.entries().data();
+  ASSERT_NE(first, second);
+  auto owner = std::move(doc);
+  owner.reset();
+  owner.assign(R"({"secondary":{"new":"right"},"primary":{"new":"left"}})");
+  ASSERT_FALSE(parse<R>(owner));
+  EXPECT_EQ(owner->primary.entries().data(), first);
+  EXPECT_EQ(owner->secondary.entries().data(), second);
+  ASSERT_EQ(owner->primary.size(), 1U);
+  EXPECT_EQ(owner->primary.entries().front().second, "left");
+  EXPECT_EQ(owner->secondary.entries().front().second, "right");
+
+  // The vectors can outlive the document. Do not dereference their views
+  // after the document releases its input.
+  auto copy = *owner->secondary;
+  auto taken = std::move(*owner->primary);
+  owner.reset();
+  owner.assign(R"({"primary":{},"secondary":{"x":"y"}})");
+  ASSERT_FALSE(parse<R>(owner));
+  EXPECT_TRUE(owner->primary.empty());
+  EXPECT_EQ(owner->secondary.entries().data(), second);
+  owner = {};
+  EXPECT_EQ(taken.entries().data(), first);
+  EXPECT_EQ(taken.size(), 1U);
+  EXPECT_EQ(copy.size(), 1U);
+}
+
+TEST(DocumentViews, MappingResetPreservesDestructorOrderAndDefaultValues) {
+  using Map = t::Mapping<t::String, t::String>;
+  using TextMap = Map::storage_type;
+  static unsigned observed;
+  observed = 0;
+
+  // Keep the schema an aggregate so only its destructor is user-provided.
+  // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
+  struct Messages {
+    Field<"items", Map> items;
+    Default<"extras", Map> extras{[]() -> TextMap {
+      TextMap map;
+      map.emplace_back("default", "value");
+      return map;
+    }()};
+
+    ~Messages() {
+      if (!items.empty() && items.entries().front().second == "ok") ++observed;
+    }
+  };
+
+  Document<Messages> doc;
+  for (int i = 0; i < 3; ++i) {
+    doc.assign(R"({"items":{"key":"ok"}})");
+    ASSERT_FALSE(parse<R>(doc));
+    ASSERT_EQ(doc->extras.size(), 1U);
+    EXPECT_EQ(doc->extras.entries().front().first, "default");
+    doc.reset();
+    EXPECT_EQ(observed, static_cast<unsigned>(i + 1));
+    doc.assign(R"({"items":{"broken":false}})");
+    EXPECT_TRUE(parse<R>(doc));
+    EXPECT_FALSE(doc);
+  }
+}
+
+TEST(DocumentViews, YamlTextMappingPreservesEscapesAndFallback) {
+  struct Labels {
+    Field<"labels", t::Mapping<t::String, t::String>> labels;
+  };
+
+  Document<Labels> doc;
+  doc.assign(R"(labels: {first: "hello\nworld", first: second})");
+  ASSERT_FALSE(parse<yaml::Reader<>>(doc));
+  const auto& entries = doc->labels->entries();
+  ASSERT_EQ(entries.size(), 2u);
+  EXPECT_EQ(entries[0].first, "first");
+  EXPECT_EQ(entries[0].second, "hello\nworld");
+  EXPECT_EQ(entries[1].first, entries[0].first);
+  EXPECT_EQ(entries[1].second, "second");
+  doc.reset();
+  doc.assign("labels: {first: example, next: [nested]}");
+  EXPECT_TRUE(parse<yaml::Reader<>>(doc));
+  EXPECT_FALSE(doc);
+}
+
+TEST(DocumentViews, JsonNumberSpansValidateAllItemsBeforePublication) {
+  struct Readings {
+    Field<"samples", t::Array<t::Int32>> samples;
+  };
+
+  Document<Readings> doc;
+  auto read = [&](const std::string& body) -> Error {
+    doc.reset();
+    doc.assign("{\"samples\":[" + body + "]}");
+    return parse<json::Reader<>>(doc);
+  };
+  for (const auto count : {1, 9, 2048, 18000}) {
+    std::string prefix;
+    for (int i = 1; i < count; ++i) prefix += "7,";
+    ASSERT_FALSE(read(prefix + " -23 "));
+    ASSERT_EQ(doc->samples->size(), static_cast<std::size_t>(count));
+    EXPECT_EQ(doc->samples->back(), -23);
+    for (const auto* tail : {",1", "1,", "01", "2147483648", "2.5", "2] 0"}) {
+      EXPECT_TRUE(read(prefix + tail)) << tail;
+      EXPECT_FALSE(doc);
+    }
+  }
 }
 
 TEST(DocumentViews, BinarySpansAndPlainTextUseDocumentStorage) {
@@ -137,6 +333,102 @@ name = "x\ny"
   doc.assign("name = \"bad\xff\"\nlabels=[]\nids=[]\n");
   EXPECT_TRUE(parse<toml::Reader<>>(doc));
   EXPECT_FALSE(doc);
+}
+
+TEST(DocumentViews, ShortEscapesAndUnicodeAcrossBlockBoundaries) {
+  struct Text {
+    Field<"text", t::String> text;
+  };
+
+  for (std::size_t split = 0; split < 33; ++split) {
+    SCOPED_TRACE(split);
+    std::string body = R"(\n)" + std::string(split, 'a');
+    std::string expected = "\n" + std::string(split, 'a');
+    for (int i = 0; i < 12; ++i) {
+      body += R"(\\\"雪\b\f\r\t\n\\u)";
+      expected += "\\\"雪\b\f\r\t\n\\u";
+    }
+    body += std::string(544, 'z');
+    expected += std::string(544, 'z');
+    Document<Text> typed;
+    Document<> dom;
+    auto check = [&]<class Reader>(const std::string& input, const std::string& value) -> void {
+      typed.assign(input);
+      ASSERT_FALSE(parse<Reader>(typed));
+      EXPECT_EQ(*typed->text, value);
+      dom.assign(input);
+      ASSERT_FALSE(parse<Reader>(dom));
+      EXPECT_EQ(dom.view()["text"], value);
+    };
+    check.operator()<toml::Reader<>>("text = \"" + body + "\"", expected);
+    check.operator()<R>(R"({"text":")" + body + R"(\uD83D\uDE00"})", expected + "😀");
+    check.operator()<R>(R"({"text":"\t)" + std::string(split, 'x') + R"(\u0000)" + body + R"("})",
+                        "\t" + std::string(split, 'x') + '\0' + expected);
+  }
+}
+
+TEST(DocumentViews, TomlSpeculationPreservesInputForReplay) {
+  Document<Payload> doc;
+  // The literal string forces a restart after two pending basic strings.
+  doc.assign(R"(name = "a\nb"
+labels = ["a\"b", 'literal']
+ids = [1, 2, 3,]
+)");
+  ASSERT_FALSE(parse<toml::Reader<>>(doc));
+  EXPECT_EQ(*doc->name, "a\nb");
+  ASSERT_EQ(doc->labels->size(), 2u);
+  EXPECT_EQ(doc->labels->front(), "a\"b");
+  EXPECT_EQ(doc->labels->back(), "literal");
+  EXPECT_EQ(doc->ids->size(), 3u);
+
+  // A closing bracket in a comment is only a hint for the reservation.
+  doc.assign(R"(name = "a\nb"
+labels = ["a\tb"]
+ids = [1,2,3,4,5,6,7,8,9, # ]
+       10,11,12,13,14,15,16,17,18,]
+)");
+  ASSERT_FALSE(parse<toml::Reader<>>(doc));
+  ASSERT_EQ(doc->ids->size(), 18u);
+  EXPECT_EQ(doc->ids->back(), 18);
+  EXPECT_EQ(*doc->name, "a\nb");
+
+  for (const char* bad : {"[1 2]", "[1,,2]", "[1,2 3]", "[1,2,3,4,5,6,7,8 9]", "[1,2,"}) {
+    doc.assign("name = \"a\\nb\"\nlabels = [\"x\\ty\"]\nids = " + std::string(bad));
+    EXPECT_TRUE(parse<toml::Reader<>>(doc)) << bad;
+    EXPECT_FALSE(doc);
+  }
+}
+
+TEST(DocumentViews, NumberSpansKeepEverySiblingAcrossPrefixSpills) {
+  struct Matrix {
+    Field<"rows", t::Array<t::Array<t::Float64>>> rows;
+  };
+
+  std::string rows = "[";
+  for (int n = 0; n <= 40; ++n) {
+    if (n) rows += ',';
+    rows += '[';
+    for (int i = 0; i < n; ++i) {
+      if (i) rows += ',';
+      rows += std::to_string(n * 100 + i) + ".5";
+    }
+    rows += ']';
+  }
+  rows += ']';
+  auto check = [&]<class Reader>(const std::string& input) -> void {
+    Document<Matrix> doc;
+    doc.assign(input);
+    ASSERT_FALSE(parse<Reader>(doc));
+    auto moved = std::move(doc);
+    ASSERT_EQ(moved->rows->size(), 41u);
+    for (std::size_t n = 0; n <= 40; ++n) {
+      const auto row = (*moved->rows)[n];
+      ASSERT_EQ(row.size(), n);
+      for (std::size_t i = 0; i < n; ++i) EXPECT_EQ(row[i], static_cast<double>(n * 100 + i) + 0.5);
+    }
+  };
+  check.operator()<toml::Reader<>>("rows = " + rows);
+  check.operator()<R>(R"({"rows":)" + rows + "}");
 }
 
 TEST(DocumentViews, EscapedViewsSurviveMoveAndReencode) {
@@ -213,6 +505,67 @@ struct ChildView {
   Field<"title", t::String> title;
   Field<"counter", t::Uint64> counter;
 };
+
+TEST(DocumentViews, QuotedMapEntriesPreserveBothEndsAndFollowingFields) {
+  struct Table {
+    Field<"labels", t::Mapping<t::String, t::String>> labels;
+    Field<"active", t::Bool> active;
+  } table;
+
+  *table.active = true;
+
+  using TrustedJson = json::Writer<json::WriterOptions{.check_utf8 = false}>;
+  using TrustedToml = toml::Writer<toml::WriterOptions{.check_utf8 = false}>;
+  auto check = [&]<class Checked, class Trusted>(const std::string& expected) -> void {
+    std::string checked, trusted;
+    ASSERT_FALSE(dump<Checked>(table, checked));
+    ASSERT_FALSE(dump<Trusted>(table, trusted));
+    EXPECT_EQ(checked, expected);
+    EXPECT_EQ(trusted, expected);
+  };
+  for (std::size_t n = 1; n <= 33; ++n) {
+    for (std::size_t pos = 0; pos < n; ++pos) {
+      std::string key(n, 'x');
+      key[pos] = '"';
+      auto escaped = key;
+      escaped.insert(pos, 1, '\\');
+      table.labels->clear();
+      table.labels->emplace_back(key, "変更を保存");
+      table.labels->emplace_back("after", "é😀");
+      check.operator()<json::Writer<>, TrustedJson>(
+          R"({"labels":{")" + escaped + R"(":"変更を保存","after":"é😀"},"active":true})");
+      check.operator()<toml::Writer<>, TrustedToml>(R"("labels" = {")" + escaped +
+                                                    R"(" = "変更を保存", "after" = "é😀"})" +
+                                                    "\n\"active\" = true\n");
+    }
+  }
+}
+
+TEST(DocumentViews, EscapedScalarPreservesSuffixAndRejectsInvalidUtf8) {
+  ChildView input;
+  *input.counter = 123456789;
+  for (std::size_t n : {0u, 7u, 8u, 15u, 16u, 31u, 32u, 63u, 64u, 511u, 1024u}) {
+    std::string text(n, '\0');
+    std::string escaped;
+    for (std::size_t i = 0; i < n; ++i) escaped += R"(\u0000)";
+    *input.title = text;
+    std::string out;
+    ASSERT_FALSE(dump<json::Writer<>>(input, out));
+    EXPECT_EQ(out, R"({"title":")" + escaped + R"(","counter":123456789})");
+    out.clear();
+    ASSERT_FALSE(dump<toml::Writer<>>(input, out));
+    EXPECT_EQ(out, "\"title\" = \"" + escaped + "\"\n\"counter\" = 123456789\n");
+    for (const auto* bytes : {"\x80", "\xc0\xaf", "\xe0\x80\x80", "\xed\xa0\x80", "\xf0\x80\x80\x80",
+                              "\xf4\x90\x80\x80", "\xf0\x90\x80"}) {
+      const auto invalid = text + bytes;
+      *input.title = invalid;
+      out.clear();
+      EXPECT_EQ(dump<json::Writer<>>(input, out).code, ErrorCode::invalid_utf8);
+      out.clear();
+      EXPECT_EQ(dump<toml::Writer<>>(input, out).code, ErrorCode::invalid_utf8);
+    }
+  }
+}
 
 struct NestedView {
   Field<"flag", t::Bool> flag;
@@ -342,6 +695,77 @@ TEST(DocumentViews, WriterBatchesPreserveRecordViewsAndFailurePath) {
                   bson::Writer<bson::WriterOptions{.check_utf8 = false}>>();
   check_row_views<json::Reader<>, json::Writer<>,
                   json::Writer<json::WriterOptions{.check_utf8 = false}>>();
+}
+
+TEST(DocumentViews, SameFormatWriteCanGrowPastInputAndReuseTheDestination) {
+  struct Numbers {
+    Field<"values", t::Array<t::Int64>> values;
+  };
+
+  std::array<std::int64_t, 1025> ids{};
+  const auto check = [&]<class Reader, class Writer>() -> void {
+    Numbers initial;
+    ids.fill(1);
+    *initial.values = ids;
+    std::string wire;
+    ASSERT_FALSE(dump<Writer>(initial, wire));
+    Document<Numbers> doc;
+    doc.assign(wire);
+    ASSERT_FALSE(parse<Reader>(doc));
+    ids.fill(std::numeric_limits<std::int64_t>::min());
+    ids.back() = std::numeric_limits<std::int64_t>::max();
+    *doc->values = ids;
+    std::string output;
+    ASSERT_FALSE(dump<Writer>(doc, output));
+    ASSERT_GT(output.size(), wire.size() * 2);
+    Document<Numbers> decoded;
+    decoded.assign(output);
+    ASSERT_FALSE(parse<Reader>(decoded));
+    ASSERT_EQ(decoded->values->size(), ids.size());
+    EXPECT_TRUE(std::ranges::equal(*decoded->values, ids));
+    *doc->values = std::span(ids).first(1);
+    output.assign("prefix");
+    std::string expected = output;
+    ASSERT_FALSE(dump<Writer>(*doc, expected));
+    ASSERT_FALSE(dump<Writer>(doc, output));
+    EXPECT_EQ(output, expected);
+  };
+  check.template operator()<R, json::Writer<>>();
+  check.template operator()<msgpack::Reader<>, msgpack::Writer<>>();
+  check.template operator()<cbor::Reader<>, cbor::Writer<>>();
+}
+
+TEST(DocumentViews, RewritingAnEditedArrayPreservesWriterErrorsAndLimits) {
+  struct Numbers {
+    Field<"data", t::Array<t::Float64>> data;
+  };
+
+  std::array<double, 601> values{};
+  Numbers original;
+  *original.data = values;
+  std::string wire;
+  ASSERT_FALSE(dump<json::Writer<>>(original, wire));
+  Document<Numbers> doc;
+  doc.assign(wire);
+  ASSERT_FALSE(parse<R>(doc));
+  std::string bytes;
+  using Limited = msgpack::Writer<64, 128>;
+  EXPECT_EQ(dump<Limited>(doc, bytes).code, ErrorCode::output_too_large);
+  bytes.clear();
+  ASSERT_FALSE(dump<msgpack::Writer<>>(doc, bytes));
+  doc.assign(bytes);
+  ASSERT_FALSE(parse<msgpack::Reader<>>(doc));
+  bytes.clear();
+  EXPECT_EQ(dump<Limited>(doc, bytes).code, ErrorCode::output_too_large);
+  doc.assign(wire);
+  ASSERT_FALSE(parse<R>(doc));
+  values.fill(std::numeric_limits<double>::max());
+  values.back() = std::numeric_limits<double>::infinity();
+  *doc->data = values;
+  std::string output;
+  const auto error = dump<json::Writer<>>(doc, output);
+  ASSERT_TRUE(error);
+  EXPECT_EQ(error.path, (ErrorPath{PathSegment::field("data"), PathSegment::element(600)}));
 }
 
 TEST(DocumentViews, TrustedJsonEscapesEachByteOfShortViews) {
@@ -804,6 +1228,189 @@ void array_boundaries() {
 TEST(DocumentViews, ShortArraysAndFallbackKeepDocumentStorage) {
   array_boundaries<bson::Reader<>, bson::Writer<>>();
   array_boundaries<yaml::Reader<>, yaml::Writer<>>();
+}
+
+TEST(DocumentViews, CopiedInputStaysWithMovedOutDom) {
+  for (const std::size_t n : {32u, 256u, 4096u, 4097u, 65536u}) {
+    const std::string original(n, 'a');
+    const std::string wire = R"({"s":")" + original + R"(\nend"})";
+    Dom detached;
+    {
+      Document<> doc;
+      doc.assign(wire);
+      ASSERT_FALSE(parse<R>(doc));
+      detached = std::move(*doc);
+      doc.reset();
+      doc.assign(R"({"s":"replacement"})");
+      ASSERT_FALSE(parse<R>(doc));
+      EXPECT_EQ(doc.view()["s"], "replacement");
+    }
+    EXPECT_EQ(detached.view()["s"], original + "\nend");
+    detached.compact();
+    EXPECT_EQ(detached.view()["s"], original + "\nend");
+  }
+}
+
+TEST(DocumentViews, ChildArraySpillAndLateFallback) {
+  struct Item {
+    Field<"s", t::String> s;
+  };
+
+  struct Row {
+    Field<"items", t::Array<Item>> items;
+    Field<"names", t::Array<t::String>> names;
+  };
+
+  struct Root {
+    Field<"version", t::Int32> version;
+    Field<"rows", t::Array<Row>> rows;
+  };
+
+  Document<Root> doc;
+  auto check = [&]<class Reader>(const std::string& wire, std::size_t count) -> void {
+    doc.reset();
+    doc.assign(wire);
+    auto err = parse<Reader>(doc);
+    ASSERT_FALSE(err) << err.detail;
+    ASSERT_EQ(doc->rows->size(), 1u);
+    const auto& row = doc->rows->front();
+    ASSERT_EQ(row.items->size(), count);
+    ASSERT_EQ(row.names->size(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+      EXPECT_EQ(*(*row.items)[i].s, "row\n" + std::to_string(i));
+      EXPECT_EQ((*row.names)[i], "name\t" + std::to_string(i));
+    }
+  };
+  std::string json_items, toml_items, names;
+  for (std::size_t i = 0; i <= 18; ++i) {
+    const auto json_rows = R"({"rows":[{"items":[)" + json_items + R"(],"names":[)" + names + "]}],";
+    check.operator()<R>(json_rows + R"("version":1})", i);
+    check.operator()<R>(json_rows + R"("vers\u0069on":1})", i);
+    const auto toml_rows = "rows = [{items=[" + toml_items + "],names=[" + names + "]}]\n";
+    check.operator()<toml::Reader<>>(toml_rows + "version = 1", i);
+    check.operator()<toml::Reader<>>(toml_rows + "version = 0x01", i);
+    const auto comma = i ? "," : "";
+    const auto suffix = std::to_string(i) + "\"";
+    json_items += std::string(comma) + R"({"s":"row\n)" + suffix + "}";
+    toml_items += std::string(comma) + R"({s="row\n)" + suffix + "}";
+    names += std::string(comma) + R"("name\t)" + suffix;
+  }
+}
+
+TEST(DocumentViews, TomlIndexedRetryKeepsNodeReservationAndOriginalEscapes) {
+  Document<> doc(256);
+  for (auto suffix : {"[group]\nn = 1", "n = 0x01", "n = 1"}) {
+    std::string wire = R"(names = ["a\nb","c\\d","\t"])"
+                       "\n";
+    wire += suffix;
+    doc.reset();
+    doc.assign(wire);
+    ASSERT_FALSE(parse<toml::Reader<>>(doc));
+    EXPECT_GE(doc->node_capacity(), 256u);
+    EXPECT_EQ(doc.view()["names"][0], "a\nb");
+    EXPECT_EQ(doc.view()["names"][1], "c\\d");
+    EXPECT_EQ(doc.view()["names"][2], "\t");
+  }
+  doc.assign("n = 1\nn = 2");
+  EXPECT_EQ(parse<toml::Reader<>>(doc).code, ErrorCode::duplicate_member);
+  EXPECT_FALSE(doc);
+}
+
+TEST(DocumentViews, TomlWideTablesCheckKeysWithinEachScope) {
+  using Reader = toml::Reader<>;
+  Document<> doc;
+  for (int count : {8, 9, 64, 85, 86, 257}) {
+    SCOPED_TRACE(count);
+    // Equal length and suffix force collisions in the small-table filter.
+    std::string entries = R"(k1000x = {inner = ["a\nb", 2]})";
+    for (int i = 1; i < count; ++i)
+      entries += ", k" + std::to_string(1000 + i) + "x = " + std::to_string(i);
+    const auto table = "{" + entries + "}";
+    doc.reset();
+    doc.assign("a = " + table + "\nb = " + table + "\nk1000x = 42");
+    ASSERT_FALSE(parse<Reader>(doc));
+    EXPECT_EQ(doc.view()["a"]["k1000x"]["inner"][0], "a\nb");
+    EXPECT_EQ(doc.view()["b"]["k1001x"], 1);
+    EXPECT_EQ(doc.view()["k1000x"], 42);
+
+    doc.reset();
+    doc.assign("a = {" + entries + R"(, "k1000x" = 0})");
+    EXPECT_EQ(parse<Reader>(doc).code, ErrorCode::duplicate_member);
+    EXPECT_FALSE(doc);
+  }
+}
+
+TEST(DocumentViews, YamlPooledValuesSurviveReuseAndKeyChecks) {
+  Document<> doc;
+  auto check = [&]<class Reader>() -> void {
+    std::string input = R"("key\t1": ["before", "a\nb", "c\\d", "after"]
+block: |-
+  first
+  second
+)";
+    doc.reset();
+    doc.assign(input);
+    input.clear();
+    ASSERT_FALSE(parse<Reader>(doc));
+    EXPECT_EQ(doc.view()["key\t1"][1], "a\nb");
+    EXPECT_EQ(doc.view()["key\t1"][2], "c\\d");
+    doc->compact();
+    EXPECT_EQ(doc.view()["key\t1"][3], "after");
+    EXPECT_EQ(doc.view()["block"], "first\nsecond");
+  };
+  check.operator()<yaml::Reader<>>();
+  using Strict = yaml::Reader<yaml::ParseOption().check_duplication(true)>;
+  check.operator()<Strict>();
+  doc.assign("\"key\\t1\": 1\n\"key\\x091\": 2");
+  EXPECT_EQ(parse<Strict>(doc).code, ErrorCode::duplicate_member);
+}
+
+TEST(DocumentViews, YamlDirectDomCommitsEscapesAndFoldedScalarsInOrder) {
+  using Reader = yaml::Reader<>;
+  Document<> doc;
+  for (std::size_t width = 0; width <= 32; ++width) {
+    const std::string text(width, 'a');
+    const auto input = std::string(R"("key\n": ["\t)") + text + R"(\\", [], {}, "\u263A", 'x''y']
+empty: |-
+folded: >-
+  first
+  second
+end: "\0\a\b\t\n\v\f\r\e\ \"\/\\"
+)";
+    doc.assign(input);
+    ASSERT_FALSE(parse<Reader>(doc));
+    const auto values = doc.view()["key\n"];
+    EXPECT_EQ(values[0], "\t" + text + "\\");
+    EXPECT_EQ(values[3], "\xe2\x98\xba");
+    EXPECT_EQ(values[4], "x'y");
+    EXPECT_EQ(doc.view()["empty"], "");
+    EXPECT_EQ(doc.view()["folded"], "first second");
+    EXPECT_EQ(doc.view()["end"], std::string_view("\0\a\b\t\n\v\f\r\x1b \"/\\", 13));
+    doc.reset();
+  }
+}
+
+TEST(DocumentViews, YamlLateFallbackReadsOriginalEscapes) {
+  using Reader = yaml::Reader<>;
+  Document<> doc;
+  const std::string prefix = R"(first: ["a\nb", "c\u0064"]
+)";
+  doc.assign(prefix + "ref: &x [1, 2]\ncopy: *x\n");
+  ASSERT_FALSE(parse<Reader>(doc));
+  EXPECT_EQ(doc.view()["first"][0], "a\nb");
+  EXPECT_EQ(doc.view()["first"][1], "cd");
+  EXPECT_EQ(doc.view()["copy"][1], 2);
+  doc.reset();
+  doc.assign(prefix + "pairs: [key: value]\n");
+  ASSERT_FALSE(parse<Reader>(doc));
+  EXPECT_EQ(doc.view()["first"][0], "a\nb");
+  EXPECT_EQ(doc.view()["pairs"][0]["key"], "value");
+  doc.reset();
+  doc.assign(prefix + "---\ninvalid\n");
+  const auto error = parse<Reader>(doc);
+  EXPECT_EQ(error.code, ErrorCode::trailing_data);
+  EXPECT_EQ(error.offset, prefix.size());
+  EXPECT_FALSE(doc);
 }
 
 TEST(DocumentViews, FrameCheckpointsSurviveStackGrowth) {

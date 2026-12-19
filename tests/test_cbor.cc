@@ -14,6 +14,7 @@
 #include "hosq/detail/byte_data.hh"
 #include "hosq/format/cbor/reader.hh"
 #include "hosq/format/cbor/writer.hh"
+#include "hosq/format/msgpack/reader.hh"
 #include "hosq/format/msgpack/writer.hh"
 #include "hosq/hosq.hh"
 #include "support/cursor_values.hh"
@@ -440,6 +441,19 @@ TEST(CborReader, ReadsDefiniteTypedFloatArraysIntoShuffledFields) {
   const auto truncated_error =
       hosq::detail::parse_value<cbor::Reader<>>(truncated, raw.substr(0, 24));
   EXPECT_TRUE(truncated_error);
+
+  // Placing a wide encoding of "b" last leaves nine bytes per float available.
+  // The single bounds check must still validate every marker and stop before "b".
+  auto padded = '\xa2' + std::string(raw.substr(5)) + "ab\x1b" + std::string(7, '\0') + '\x19';
+  Doc ordered;
+  ASSERT_FALSE(hosq::detail::parse_value<cbor::Reader<>>(ordered, padded));
+  EXPECT_EQ(*ordered.values, *doc.values);
+  EXPECT_EQ(*ordered.other, 25);
+  padded[7] = '\xf5';  // Replace the binary32 marker with true.
+  Doc invalid;
+  const auto wrong_type = hosq::detail::parse_value<cbor::Reader<>>(invalid, padded);
+  EXPECT_EQ(wrong_type.code, ErrorCode::type_mismatch);
+  EXPECT_EQ(wrong_type.offset, 7u);
 }
 
 TEST(CborReader, ProjectionSkipsUnknownNestedAndValidatesErrors) {
@@ -473,6 +487,46 @@ TEST(CborReader, ProjectionSkipsUnknownNestedAndValidatesErrors) {
   // Truncated and trailing data are rejected.
   EXPECT_TRUE(hosq::detail::parse_value<cbor::Reader<>>(proj, raw.substr(0, 3)));
   EXPECT_TRUE(hosq::detail::parse_value<cbor::Reader<>>(proj, raw + std::string(1, '\0')));
+}
+
+struct ObserveCountedMember {
+  static inline std::vector<int> visits;
+
+  auto operator()(int input) const -> int {
+    visits.push_back(input);
+    return input;
+  }
+};
+
+TEST(CountedBinaryReader, ProjectionResumesWithoutReplayingCustomScalarSteps) {
+  using Observed =
+      Elem<scan::scalar | decode::integer<int> | step<ObserveCountedMember> | store::assign,
+           encode::value>;
+
+  struct Row {
+    Field<"a", types::Int32> a;
+    Entry<Key<"b">, Observed> b;
+    Entry<Key<"c">, Observed> c;
+  };
+  auto check = []<class Reader>(char map_marker, char key_marker) -> void {
+    // The declaration-order prefix ends at "a". After "c" has invoked
+    // its custom step, the final member can still require the token reader.
+    const std::string prefix{map_marker, key_marker, 'a', 1, key_marker, 'c', 3};
+    auto parse = [&](char key) -> Error {
+      ObserveCountedMember::visits.clear();
+      Row row;
+      return hosq::detail::parse_value<Reader>(row, prefix + key_marker + key + '\x02');
+    };
+    ASSERT_FALSE(parse('b'));
+    EXPECT_EQ(ObserveCountedMember::visits, (std::vector<int>{3, 2}));
+    const auto unknown = parse('x');
+    EXPECT_EQ(unknown.code, ErrorCode::unknown_member);
+    EXPECT_EQ(unknown.offset, prefix.size() + 1);
+    EXPECT_EQ(ObserveCountedMember::visits, (std::vector<int>{3}));
+  };
+
+  check.template operator()<cbor::Reader<>>('\xa3', '\x61');
+  check.template operator()<msgpack::Reader<>>('\x83', '\xa1');
 }
 
 template <class Native, class Bounded>

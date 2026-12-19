@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -126,21 +127,31 @@ class BasicReader : public ReaderBase<BasicReader<Schema, Config>> {
   };
 
   struct ArgTok {
-    std::string text;
+    std::string_view raw;
+    std::string decoded;
     std::size_t offset = 0;
     bool quoted = false;
+
+    // Derive the view after tokenization: moving an SSO string can change
+    // its address when the argument vector grows.
+    [[nodiscard]] auto text() const noexcept -> std::string_view {
+      return raw.empty() ? std::string_view(decoded) : raw;
+    }
   };
+
+  struct Arguments;
 
   struct TreeNode {
     bool is_object = false;
     bool is_array = false;
     std::size_t offset = 0;
     detail::ValueKind hint = detail::ValueKind::Auto;
-    std::string scalar_text;
-    std::vector<std::pair<std::string, TreeNode>> members;
-    std::vector<TreeNode> items;
+    // The tree lives only until emit_node copies the strings to the event pool.
+    std::string_view scalar_text{};
+    std::vector<std::pair<std::string_view, TreeNode>> members{};
+    std::vector<TreeNode> items{};
 
-    auto get_or_add_member(std::string_view key, std::size_t off) -> TreeNode&;
+    auto get_or_add_member(std::string_view key, std::size_t off) -> std::pair<TreeNode&, bool>;
   };
 
  public:
@@ -218,9 +229,11 @@ class BasicReader : public ReaderBase<BasicReader<Schema, Config>> {
 
   static auto assign_path(TreeNode& root, std::string_view key_path, std::string_view value,
                           std::size_t offset, detail::ValueKind kind, detail::ValueKind elem_kind,
-                          state_type& s) -> bool;
+                          ::hosq::detail::ErrorInfo& failure) -> bool;
 
   static void emit_pool_str(state_type& s, std::size_t offset, std::string_view sv);
+
+  static auto parse_number(std::string_view text) -> Scalar;
 
   static void emit_scalar(const TreeNode& node, state_type& s);
 
@@ -683,14 +696,15 @@ auto help(std::string_view program, std::string_view summary) -> std::string {
 
 template <class Schema, auto Config>
 inline auto BasicReader<Schema, Config>::TreeNode::get_or_add_member(std::string_view key,
-                                                                     std::size_t off) -> TreeNode& {
+                                                                     std::size_t off)
+    -> std::pair<TreeNode&, bool> {
   for (auto& [k, v] : members) {
-    if (k == key) return v;
+    if (k == key) return {v, false};
   }
   TreeNode child;
   child.offset = off;
-  members.emplace_back(std::string(key), std::move(child));
-  return members.back().second;
+  members.emplace_back(key, std::move(child));
+  return {members.back().second, true};
 }
 
 template <class Schema, auto Config>
@@ -706,6 +720,120 @@ inline void BasicReader<Schema, Config>::state_type::rollback(Checkpoint c) {
   scalar = c.scalar;
 }
 
+// Interpret already tokenized arguments. Dotted paths and repeated values
+// belong to the tree builder, independent of the option spelling.
+template <class Schema, auto Config>
+struct BasicReader<Schema, Config>::Arguments {
+  using Kind = detail::ValueKind;
+
+  TreeNode root{.is_object = true};
+  ::hosq::detail::ErrorInfo failure = ::hosq::detail::ErrorInfo::ok();
+  std::span<const ArgTok> remaining;
+
+  auto take() noexcept -> const ArgTok& {
+    const auto& arg = remaining.front();
+    remaining = remaining.subspan(1);
+    return arg;
+  }
+
+  auto flag(std::string_view key, std::size_t offset, bool enabled) -> bool {
+    return assign_path(root, key, enabled ? "true" : "false", offset, Kind::Bool, Kind::Auto,
+                       failure);
+  }
+
+  auto value(std::string_view key, const detail::FieldMeta* field, std::string_view text,
+             std::size_t offset) -> bool {
+    return assign_path(root, key, text, offset, field ? field->kind : Kind::Auto,
+                       field ? field->elem_kind : Kind::Auto, failure);
+  }
+
+  // An untyped long option may be a flag followed by another option.
+  // Short options and known value fields consume the next argument as-is.
+  auto next_value(std::string_view key, const detail::FieldMeta* field, std::size_t offset,
+                  bool is_short) -> bool {
+    const bool infer = !field || field->kind == Kind::Auto;
+    if (!remaining.empty()) {
+      const auto& next = remaining.front();
+      if (!infer || is_short || next.quoted || !next.text().starts_with('-') ||
+          looks_negative_number(next.text())) {
+        const auto& arg = take();
+        return value(key, field, arg.text(), arg.offset);
+      }
+    }
+    if (infer) return flag(key, offset, true);
+    failure = {
+        .code = ErrorCode::unexpected_eof,
+        .offset = offset,
+        .detail = is_short ? "missing value for short CLI option" : "missing value for CLI option"};
+    return false;
+  }
+
+  auto long_option(std::string_view rest, std::size_t offset) -> bool {
+    const auto eq = rest.find('=');
+    const auto name = rest.substr(0, eq);
+    if (eq == std::string_view::npos && name.size() > 3 && name.starts_with("no-")) {
+      const auto base = name.substr(3);
+      const auto* field = find_by_key(base);
+      if (field ? field->kind == Kind::Bool : std::is_void_v<Schema>)
+        return flag(base, offset, false);
+    }
+    const auto* field = find_by_key(name);
+    const auto key = field ? field->key : name;
+    if (eq != std::string_view::npos) return value(key, field, rest.substr(eq + 1), offset);
+    if (field && field->kind == Kind::Bool) return flag(key, offset, true);
+    return next_value(key, field, offset, false);
+  }
+
+  auto short_options(std::string_view group, std::size_t offset) -> bool {
+    // A boolean consumes one character. The first value option consumes
+    // the rest of the cluster (-vj4, -vj=4) or the following argument.
+    while (!group.empty()) {
+      const auto* field = find_by_short(group.front());
+      if (!field && !std::is_void_v<Schema>) {
+        failure = {.code = ErrorCode::unknown_member,
+                   .offset = offset,
+                   .detail = "unknown short CLI option"};
+        return false;
+      }
+      const auto key = field ? field->key : group.substr(0, 1);
+      group.remove_prefix(1);
+      if (field && field->kind == Kind::Bool) {
+        if (!flag(key, offset, true)) return false;
+        ++offset;
+        continue;
+      }
+      if (group.empty()) return next_value(key, field, offset, true);
+      if (group.front() == '=') group.remove_prefix(1);
+      return value(key, field, group, offset + 1);
+    }
+    return true;
+  }
+
+  auto parse() -> bool {
+    const auto* pos = find_positional();
+    bool positional_only = false;
+    while (!remaining.empty()) {
+      const auto& arg = take();
+      const auto text = arg.text();
+      if (!positional_only && !arg.quoted && text.size() > 1 && text.front() == '-' &&
+          !looks_negative_number(text)) {
+        if (text == "--") {
+          positional_only = true;
+        } else if (text.starts_with("--")) {
+          if (!long_option(text.substr(2), arg.offset)) return false;
+        } else if (!short_options(text.substr(1), arg.offset + 1)) {
+          return false;
+        }
+      } else if (!assign_path(root, pos ? pos->key : "--", text, arg.offset,
+                              pos ? pos->kind : Kind::Array, pos ? pos->elem_kind : Kind::String,
+                              failure)) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
 template <class Schema, auto Config>
 inline void BasicReader<Schema, Config>::reset(state_type& s, input_type in) const {
   s = {};
@@ -719,125 +847,12 @@ inline void BasicReader<Schema, Config>::reset(state_type& s, input_type in) con
   std::vector<ArgTok> args;
   if (!tokenize(in, args, s)) return;
 
-  TreeNode root;
-  root.is_object = true;
-  root.offset = 0;
-
-  const auto* pos_meta = find_positional();
-  const std::string_view pos_key = pos_meta ? pos_meta->key : "--";
-  const auto pos_kind = pos_meta ? pos_meta->kind : detail::ValueKind::Array;
-  const auto pos_elem_kind = pos_meta ? pos_meta->elem_kind : detail::ValueKind::String;
-
-  bool end_of_opts = false;
-  for (std::size_t i = 0; i < args.size(); ++i) {
-    const auto& arg = args[i];
-    if (!end_of_opts && !arg.quoted && arg.text == "--") {
-      end_of_opts = true;
-      continue;
-    }
-    if (!end_of_opts && !arg.quoted && arg.text.size() > 2 && arg.text[0] == '-' &&
-        arg.text[1] == '-') {
-      std::string_view rest(arg.text);
-      rest.remove_prefix(2);
-      std::string_view key = rest;
-      bool has_eq = false;
-      std::string_view eq_val;
-      if (const auto eq = rest.find('='); eq != std::string_view::npos) {
-        key = rest.substr(0, eq);
-        eq_val = rest.substr(eq + 1);
-        has_eq = true;
-      }
-      // --no-flag negation for booleans.
-      if (!has_eq && key.size() > 3 && key.starts_with("no-")) {
-        const auto base_key = key.substr(3);
-        const auto* meta = find_by_key(base_key);
-        if ((meta && meta->kind == detail::ValueKind::Bool) || (!meta && std::is_void_v<Schema>)) {
-          if (!assign_path(root, base_key, "false", arg.offset, detail::ValueKind::Bool,
-                           detail::ValueKind::Auto, s))
-            return;
-          continue;
-        }
-      }
-      const auto* meta = find_by_key(key);
-      const std::string_view target_key = meta ? meta->key : key;
-      const auto kind = meta ? meta->kind : detail::ValueKind::Auto;
-      const auto ekind = meta ? meta->elem_kind : detail::ValueKind::Auto;
-      if (has_eq) {
-        if (!assign_path(root, target_key, eq_val, arg.offset, kind, ekind, s)) return;
-        continue;
-      }
-      if (kind == detail::ValueKind::Bool) {
-        if (!assign_path(root, target_key, "true", arg.offset, detail::ValueKind::Bool,
-                         detail::ValueKind::Auto, s))
-          return;
-        continue;
-      }
-      if (i + 1 < args.size() &&
-          (kind != detail::ValueKind::Auto || args[i + 1].quoted || args[i + 1].text.empty() ||
-           args[i + 1].text[0] != '-' || looks_negative_number(args[i + 1].text))) {
-        const auto& val_arg = args[++i];
-        if (!assign_path(root, target_key, val_arg.text, val_arg.offset, kind, ekind, s)) return;
-      } else if (kind == detail::ValueKind::Auto) {
-        if (!assign_path(root, target_key, "true", arg.offset, detail::ValueKind::Bool,
-                         detail::ValueKind::Auto, s))
-          return;
-      } else {
-        s.failure = ::hosq::detail::ErrorInfo{ErrorCode::unexpected_eof, arg.offset,
-                                              "missing value for CLI option"};
-        return;
-      }
-      continue;
-    }
-
-    if (!end_of_opts && !arg.quoted && arg.text.size() >= 2 && arg.text[0] == '-' &&
-        !looks_negative_number(arg.text)) {
-      // Short option(s): -p 8080, -p=8080, -p8080, -vj4, -vh
-      for (std::size_t j = 1; j < arg.text.size(); ++j) {
-        const char ch = arg.text[j];
-        const auto* meta = find_by_short(ch);
-        std::string single_key(1, ch);
-        const std::string_view key = meta ? meta->key : single_key;
-        const auto kind = meta ? meta->kind : detail::ValueKind::Auto;
-        const auto ekind = meta ? meta->elem_kind : detail::ValueKind::Auto;
-        if (!meta && !std::is_void_v<Schema>) {
-          s.failure = ::hosq::detail::ErrorInfo{ErrorCode::unknown_member, arg.offset + j,
-                                                "unknown short CLI option"};
-          return;
-        }
-        if (kind == detail::ValueKind::Bool) {
-          if (!assign_path(root, key, "true", arg.offset + j, detail::ValueKind::Bool,
-                           detail::ValueKind::Auto, s))
-            return;
-          continue;
-        }
-        if (j + 1 < arg.text.size()) {
-          std::string_view attached(arg.text);
-          attached.remove_prefix(j + 1);
-          if (!attached.empty() && attached.front() == '=') attached.remove_prefix(1);
-          if (!assign_path(root, key, attached, arg.offset + j + 1, kind, ekind, s)) return;
-          break;
-        }
-        if (i + 1 < args.size()) {
-          const auto& val_arg = args[++i];
-          if (!assign_path(root, key, val_arg.text, val_arg.offset, kind, ekind, s)) return;
-        } else if (kind == detail::ValueKind::Auto) {
-          if (!assign_path(root, key, "true", arg.offset + j, detail::ValueKind::Bool,
-                           detail::ValueKind::Auto, s))
-            return;
-        } else {
-          s.failure = ::hosq::detail::ErrorInfo{ErrorCode::unexpected_eof, arg.offset + j,
-                                                "missing value for short CLI option"};
-          return;
-        }
-      }
-      continue;
-    }
-
-    // Positional argument.
-    if (!assign_path(root, pos_key, arg.text, arg.offset, pos_kind, pos_elem_kind, s)) return;
+  Arguments parser{.remaining = args};
+  if (!parser.parse()) {
+    s.failure = parser.failure;
+    return;
   }
-
-  emit_node(root, s, 0);
+  emit_node(parser.root, s, 0);
 }
 
 template <class Schema, auto Config>
@@ -935,51 +950,46 @@ inline auto BasicReader<Schema, Config>::looks_negative_number(std::string_view 
 template <class Schema, auto Config>
 inline auto BasicReader<Schema, Config>::tokenize(std::string_view in, std::vector<ArgTok>& out,
                                                   state_type& s) -> bool {
+  auto space = [](char c) noexcept -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+  };
   std::size_t pos = 0;
   while (pos < in.size()) {
-    while (pos < in.size() &&
-           (in[pos] == ' ' || in[pos] == '\t' || in[pos] == '\n' || in[pos] == '\r'))
+    if (space(in[pos])) {
       ++pos;
-    if (pos >= in.size()) break;
+      continue;
+    }
     ArgTok tok;
     tok.offset = pos;
-    while (pos < in.size()) {
-      const char c = in[pos];
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
-      if (c == '"') {
-        tok.quoted = true;
-        ++pos;
-        while (pos < in.size() && in[pos] != '"') {
-          if (in[pos] == '\\' && pos + 1 < in.size()) {
-            ++pos;
-            tok.text.push_back(in[pos++]);
-          } else {
-            tok.text.push_back(in[pos++]);
-          }
+    // Plain arguments borrow the input. Only quotes or escapes require
+    // assembling a new string from several pieces.
+    while (pos < in.size() && !space(in[pos]) && in[pos] != '"' && in[pos] != '\'' &&
+           in[pos] != '\\')
+      ++pos;
+    const auto prefix = in.substr(tok.offset, pos - tok.offset);
+    if (pos == in.size() || space(in[pos])) {
+      tok.raw = prefix;
+    } else {
+      tok.decoded.assign(prefix);
+      while (pos < in.size() && !space(in[pos])) {
+        const char c = in[pos++];
+        if (c != '"' && c != '\'') {
+          tok.decoded.push_back(c == '\\' && pos < in.size() ? in[pos++] : c);
+          continue;
         }
-        if (pos >= in.size()) {
-          s.failure = ::hosq::detail::ErrorInfo{ErrorCode::unexpected_eof, tok.offset,
-                                                "unterminated double-quoted CLI argument"};
+        tok.quoted = true;
+        while (pos < in.size() && in[pos] != c) {
+          if (c == '"' && in[pos] == '\\' && pos + 1 < in.size()) ++pos;
+          tok.decoded.push_back(in[pos++]);
+        }
+        if (pos == in.size()) {
+          s.failure = {.code = ErrorCode::unexpected_eof,
+                       .offset = tok.offset,
+                       .detail = c == '"' ? "unterminated double-quoted CLI argument"
+                                          : "unterminated single-quoted CLI argument"};
           return false;
         }
         ++pos;
-      } else if (c == '\'') {
-        tok.quoted = true;
-        ++pos;
-        while (pos < in.size() && in[pos] != '\'') {
-          tok.text.push_back(in[pos++]);
-        }
-        if (pos >= in.size()) {
-          s.failure = ::hosq::detail::ErrorInfo{ErrorCode::unexpected_eof, tok.offset,
-                                                "unterminated single-quoted CLI argument"};
-          return false;
-        }
-        ++pos;
-      } else if (c == '\\' && pos + 1 < in.size()) {
-        ++pos;
-        tok.text.push_back(in[pos++]);
-      } else {
-        tok.text.push_back(in[pos++]);
       }
     }
     out.push_back(std::move(tok));
@@ -991,60 +1001,36 @@ template <class Schema, auto Config>
 inline auto BasicReader<Schema, Config>::assign_path(TreeNode& root, std::string_view key_path,
                                                      std::string_view value, std::size_t offset,
                                                      detail::ValueKind kind,
-                                                     detail::ValueKind elem_kind, state_type& s)
-    -> bool {
+                                                     detail::ValueKind elem_kind,
+                                                     ::hosq::detail::ErrorInfo& failure) -> bool {
   TreeNode* cur = &root;
   std::size_t depth = 0;
   while (true) {
     const auto dot = key_path.find('.');
     if (dot == std::string_view::npos) break;
     if (++depth >= MaxDepth) {
-      s.failure = ::hosq::detail::ErrorInfo{.code = ErrorCode::depth_limit_exceeded,
-                                            .offset = offset,
-                                            .detail = "CLI option depth limit"};
+      failure = ::hosq::detail::ErrorInfo{.code = ErrorCode::depth_limit_exceeded,
+                                          .offset = offset,
+                                          .detail = "CLI option depth limit"};
       return false;
     }
     const auto seg = key_path.substr(0, dot);
-    cur = &cur->get_or_add_member(seg, offset);
+    cur = &cur->get_or_add_member(seg, offset).first;
     cur->is_object = true;
     key_path.remove_prefix(dot + 1);
   }
-  bool existed = false;
-  for (const auto& [k, _] : cur->members) {
-    if (k == key_path) {
-      existed = true;
-      break;
-    }
-  }
-  TreeNode& slot = cur->get_or_add_member(key_path, offset);
-  if (kind == detail::ValueKind::Array) {
-    slot.is_array = true;
-    TreeNode item;
-    item.offset = offset;
-    item.hint = elem_kind;
-    item.scalar_text.assign(value.data(), value.size());
-    slot.items.push_back(std::move(item));
+  auto [slot, inserted] = cur->get_or_add_member(key_path, offset);
+  if (inserted && kind != detail::ValueKind::Array) {
+    slot.hint = kind;
+    slot.scalar_text = value;
     return true;
   }
-  if (existed) {
-    if (!slot.is_array) {
-      TreeNode first;
-      first.offset = slot.offset;
-      first.hint = slot.hint;
-      first.scalar_text = std::move(slot.scalar_text);
-      slot.is_array = true;
-      slot.items.push_back(std::move(first));
-    }
-    TreeNode next;
-    next.offset = offset;
-    next.hint = elem_kind;
-    next.scalar_text.assign(value.data(), value.size());
-    slot.items.push_back(std::move(next));
-    return true;
-  }
-  slot.offset = offset;
-  slot.hint = kind;
-  slot.scalar_text.assign(value.data(), value.size());
+  // A repeated scalar promotes the original value to the first element.
+  if (!slot.is_array && kind != detail::ValueKind::Array)
+    slot.items.push_back(
+        TreeNode{.offset = slot.offset, .hint = slot.hint, .scalar_text = slot.scalar_text});
+  slot.is_array = true;
+  slot.items.push_back(TreeNode{.offset = offset, .hint = elem_kind, .scalar_text = value});
   return true;
 }
 
@@ -1058,6 +1044,29 @@ inline void BasicReader<Schema, Config>::emit_pool_str(state_type& s, std::size_
   ev.from_pool = true;
   s.pool.append(sv);
   s.events.push_back(ev);
+}
+
+template <class Schema, auto Config>
+inline auto BasicReader<Schema, Config>::parse_number(std::string_view text) -> Scalar {
+  if (text.empty()) return {};
+  const char first = text.front();
+  if ((first < '0' || first > '9') && first != '-' && first != '+') return {};
+  if (first == '+') text.remove_prefix(1);
+  if (text.empty()) return {};
+  const auto* begin = text.data();
+  const auto* end = begin + text.size();
+  std::int64_t i = 0;
+  const auto integer = std::from_chars(begin, end, i);
+  if (integer.ec == std::errc{} && integer.ptr == end) return i;
+  if (integer.ec == std::errc::result_out_of_range && text.front() != '-') {
+    std::uint64_t u = 0;
+    const auto wide = std::from_chars(begin, end, u);
+    if (wide.ec == std::errc{} && wide.ptr == end) return u;
+  }
+  double d = 0;
+  const auto real = std::from_chars(begin, end, d);
+  if (real.ec == std::errc{} && real.ptr == end) return d;
+  return {};
 }
 
 template <class Schema, auto Config>
@@ -1087,44 +1096,14 @@ inline void BasicReader<Schema, Config>::emit_scalar(const TreeNode& node, state
     s.events.push_back(ev);
     return;
   }
-  if ((node.hint == detail::ValueKind::Number || node.hint == detail::ValueKind::Auto) &&
-      !text.empty()) {
-    const char first = text.front();
-    if ((first >= '0' && first <= '9') || first == '-' || first == '+') {
-      std::string_view digits = text;
-      if (digits.front() == '+') digits.remove_prefix(1);
-      std::int64_t iv = 0;
-      const auto ires = std::from_chars(digits.data(), digits.data() + digits.size(), iv, 10);
-      if (ires.ec == std::errc{} && ires.ptr == digits.data() + digits.size()) {
-        Event ev;
-        ev.token = {node.offset, text.size(), TokenType::Scalar,
-                    static_cast<std::uint8_t>(C::number)};
-        ev.scalar = iv;
-        s.events.push_back(ev);
-        return;
-      }
-      if (ires.ec == std::errc::result_out_of_range && digits.front() != '-') {
-        std::uint64_t uv = 0;
-        const auto ures = std::from_chars(digits.data(), digits.data() + digits.size(), uv, 10);
-        if (ures.ec == std::errc{} && ures.ptr == digits.data() + digits.size()) {
-          Event ev;
-          ev.token = {node.offset, text.size(), TokenType::Scalar,
-                      static_cast<std::uint8_t>(C::number)};
-          ev.scalar = uv;
-          s.events.push_back(ev);
-          return;
-        }
-      }
-      double dv = 0.0;
-      const auto fres = std::from_chars(digits.data(), digits.data() + digits.size(), dv);
-      if (fres.ec == std::errc{} && fres.ptr == digits.data() + digits.size()) {
-        Event ev;
-        ev.token = {node.offset, text.size(), TokenType::Scalar,
-                    static_cast<std::uint8_t>(C::number)};
-        ev.scalar = dv;
-        s.events.push_back(ev);
-        return;
-      }
+  if (node.hint == detail::ValueKind::Number || node.hint == detail::ValueKind::Auto) {
+    auto number = parse_number(text);
+    if (!std::holds_alternative<std::monostate>(number)) {
+      Event ev;
+      ev.token = {node.offset, text.size(), TokenType::Scalar, static_cast<std::uint8_t>(C::number)};
+      ev.scalar = number;
+      s.events.push_back(ev);
+      return;
     }
   }
   emit_pool_str(s, node.offset, text);

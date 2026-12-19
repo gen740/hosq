@@ -106,6 +106,31 @@ TEST(BinaryRecordWriter, MessagePackStagingAndDiagnostics) {
 
 TEST(BinaryRecordWriter, CborStagingAndDiagnostics) { check_record_writer<cbor::Writer>(); }
 
+TEST(BinaryRecordWriter, DefiniteArrayHeaderBoundariesMatchScalarEncoding) {
+  struct Row {
+    hosq::Field<"v", types::Bool> flag;
+  };
+  using Pipe = std::remove_cv_t<decltype(encode::value)>;
+  auto check = []<class Writer>(const std::vector<Row>& rows) -> void {
+    std::string fast, reference;
+    Writer batch(fast), scalar(reference);
+    ext::EncodePipeline<Writer, Pipe>::encode(rows, batch);
+    ASSERT_TRUE(detail::encode_native_value(rows, scalar));
+    (void)batch.write({0, TokenType::End, 0});
+    (void)scalar.write({0, TokenType::End, 0});
+    ASSERT_FALSE(batch.error());
+    ASSERT_FALSE(scalar.error());
+    EXPECT_EQ(fast, reference);
+  };
+  for (const auto n : {15u, 16u, 23u, 24u, 255u, 256u, 65535u, 65536u}) {
+    SCOPED_TRACE(n);
+    std::vector<Row> rows(n);
+    *rows.back().flag = true;
+    check.template operator()<cbor::Writer<>>(rows);
+    check.template operator()<msgpack::Writer<>>(rows);
+  }
+}
+
 TEST(BinaryRecordWriter, KnownArrayHeaderReplaysFailuresAtTheOriginalOffset) {
   struct Row {
     hosq::Field<"text", cursor_test::Text> text;

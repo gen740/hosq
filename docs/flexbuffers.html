@@ -52,14 +52,18 @@
   <a href="bson.html">BSON</a>
   <a href="flexbuffers.html" aria-current="page">FlexBuffers</a>
 </nav>
-<p>The reader materializes a tree from the buffer. A vector becomes an array, a map becomes an object and a blob remains binary. The DOM does not preserve shared offsets.</p>
+<p>Read a known schema into <code>hosq::Document&lt;T&gt;</code> or use <code>hosq::Document&lt;&gt;</code> for a DOM. In the DOM, a vector becomes an array, a map becomes an object and a blob remains binary. The DOM does not preserve shared offsets.</p>
 <p id="matrix"><a href="type-mapping.html">Compare field types across formats →</a></p>
+<h2 id="reuse">Read multiple buffers</h2>
+<p>Keep one <code>Document&lt;T&gt;</code> outside the loop. After consuming each result, call <code>doc.reset()</code>, then <code>doc.assign(next_buffer)</code> and <code>hosq::parse&lt;hosq::flexbuffers::Reader&lt;&gt;&gt;(doc)</code>. Check the returned error before using the next result.</p>
+<p>With <code>namespace t = hosq::types</code>, use <code>t::Array&lt;t::Float64&gt;</code> for measurements and <code>t::Mapping&lt;t::String, t::String&gt;</code> for translations. Arrays can reuse arena storage. String keys and values point into the document’s input. Finish using the spans and views before <a href="document.html#reuse">resetting the document</a>.</p>
 <h2 id="options">Reader and writer options</h2>
 <p>The reader checks UTF-8 and limits nesting to 64 levels by default. Set <code>check_duplication</code> to reject duplicate DOM keys. See <a href="reader.html#defaults">reader defaults</a>.</p>
 <figure class="listing"><figcaption><span>Configure FlexBuffers validation</span><span class="language">C++</span></figcaption>
 <pre tabindex="0"><code class="language-cpp">namespace fmt = hosq::flexbuffers;
 using Reader = fmt::Reader&lt;fmt::ReaderOptions{.check_utf8 = true}&gt;;
 using Writer = fmt::Writer&lt;fmt::WriterOptions{.check_utf8 = true}&gt;;</code></pre></figure>
+<p>When writing FlexBuffers repeatedly, keep your <code>Document</code> and output string between writes. Passing the document to <code>dump</code> lets the writer <a href="document.html#flexbuffers-storage">reuse storage for pending values and sorting keys</a>.</p>
 <h2 id="example">Read FlexBuffers and write JSON</h2>
 <figure class="listing"><figcaption><span>Convert a file with one port setting</span><span class="language">C++</span></figcaption>
 <pre tabindex="0"><code class="language-cpp"><span class="directive">#include</span> <span class="str">&lt;hosq/hosq.hh&gt;</span>

@@ -14,6 +14,7 @@
 #include "hosq/detail/as_tuple.hh"
 #include "hosq/detail/compiler.hh"
 #include "hosq/detail/error_path.hh"
+#include "hosq/detail/input_view.hh"
 #include "hosq/detail/type_traits.hh"
 #include "hosq/element.hh"
 #include "hosq/entry.hh"
@@ -48,6 +49,15 @@ struct DecodeOptions {
 namespace hosq::detail {
 
 class DocumentStorage;
+
+// Small member handlers benefit from forced inlining. Readers with large
+// container decoders can leave this decision to the compiler.
+template <class R>
+inline constexpr bool inline_member_handler = []() -> bool {
+  if constexpr (requires { reader_traits_t<R>::inline_member_handler; })
+    return reader_traits_t<R>::inline_member_handler;
+  return true;
+}();
 
 template <class R>
 class Decoder {
@@ -99,6 +109,15 @@ class Decoder<R> {
                                                DecodeOptions options = {}) -> Error;
 
  private:
+  using EntryInput = detail::ActiveEntryInput<R>;
+
+  void bind_storage();
+
+  template <class T>
+  void prepare_cursor(input_type& input);
+
+  auto finish_document(DecodeOptions options) -> Error;
+
   template <class T>
   auto decode_prepared(T& t, DecodeOptions options) -> Error;
 
@@ -170,13 +189,11 @@ class Decoder<R> {
     std::reference_wrapper<Field> field;
     std::reference_wrapper<NamedMemberState<N>> state;
 
-    // Keep JSON's container decoder out of the key-dispatch loop when the
-    // compiler deems it too large to inline.
     auto operator()() const -> void
-      requires(ReaderTraits<R>::format == Format::json);
+      requires(!inline_member_handler<R>);
 
     HOSQ_ALWAYS_INLINE auto operator()() const -> void
-      requires(ReaderTraits<R>::format != Format::json);
+      requires(inline_member_handler<R>);
 
    private:
     HOSQ_ALWAYS_INLINE void decode_member() const;
@@ -259,7 +276,6 @@ auto parse_value(T& t, typename R::input_type input, DecodeOptions options = {})
 template <ReaderConcept R>
 template <class T>
   requires detail::RequiredDecoderAcceptableT<T>
-
 auto Decoder<R>::decode(T& t, input_type input, DecodeOptions options) -> Error {
   reader_.reset(reader_state_, input);
   return decode_prepared(t, options);
@@ -268,34 +284,44 @@ auto Decoder<R>::decode(T& t, input_type input, DecodeOptions options) -> Error 
 template <ReaderConcept R>
 template <class T>
   requires detail::RequiredDecoderAcceptableT<T>
-
 auto Decoder<R>::decode_document(T& t, input_type input, DecodeOptions options) -> Error {
-  if constexpr (requires { reader_state_.document_storage = storage_; })
-    reader_state_.document_storage = storage_;
+  bind_storage();
+  // A successful whole-document specialization also owns suffix validation.
   if constexpr (requires {
                   {
-                    detail::ActiveEntryInput<R>{}.try_decode_document(reader_, reader_state_, input,
-                                                                      t)
+                    EntryInput{}.try_decode_document(reader_, reader_state_, input, t)
                   } -> std::same_as<bool>;
                 }) {
-    if (detail::ActiveEntryInput<R>{}.try_decode_document(reader_, reader_state_, input, t))
-      return Error::ok();
+    if (EntryInput{}.try_decode_document(reader_, reader_state_, input, t)) return Error::ok();
   }
-  // A backend may prepare a shape-specialized cursor before ordinary
-  // dispatch. Declining the fast path always resets with the normal reader.
-  const auto result = [&]() -> Error {
-    if constexpr (requires {
-                    {
-                      detail::ActiveEntryInput<R>{}.template prepare_document<T>(
-                          reader_, reader_state_, input)
-                    } -> std::same_as<bool>;
-                  }) {
-      if (detail::ActiveEntryInput<R>{}.template prepare_document<T>(reader_, reader_state_, input))
-        return decode_prepared(t, options);
-    }
-    return decode(t, input, options);
-  }();
-  if (result) return result;
+  prepare_cursor<T>(input);
+  if (auto error = decode_prepared(t, options)) return error;
+  return finish_document(options);
+}
+
+template <ReaderConcept R>
+inline void Decoder<R>::bind_storage() {
+  if constexpr (requires { reader_state_.document_storage = storage_; })
+    reader_state_.document_storage = storage_;
+}
+
+template <ReaderConcept R>
+template <class T>
+void Decoder<R>::prepare_cursor(input_type& input) {
+  // A reader may recognize the shape but leave the actual steps to the
+  // ordinary pipeline. A declined attempt must start again at the beginning.
+  if constexpr (requires {
+                  {
+                    EntryInput{}.template prepare_document<T>(reader_, reader_state_, input)
+                  } -> std::same_as<bool>;
+                }) {
+    if (EntryInput{}.template prepare_document<T>(reader_, reader_state_, input)) return;
+  }
+  reader_.reset(reader_state_, input);
+}
+
+template <ReaderConcept R>
+inline auto Decoder<R>::finish_document(DecodeOptions options) -> Error {
   // Nested decoding stops on the decoded value's last token.
   if (!hosq::next_token<Expect::document_end>(reader_, reader_state_))
     return with_error_path(reader_.error(reader_state_), reader_, reader_state_, options);
@@ -309,7 +335,6 @@ auto Decoder<R>::decode_document(T& t, input_type input, DecodeOptions options) 
 template <ReaderConcept R>
 template <class T>
   requires detail::RequiredDecoderAcceptableT<T>
-
 HOSQ_ALWAYS_INLINE auto Decoder<R>::decode_nested(T& t, reader_type& reader,
                                                   reader_state_type& reader_state,
                                                   DecodeOptions options) -> Error {
@@ -322,8 +347,8 @@ HOSQ_ALWAYS_INLINE auto Decoder<R>::decode_nested(T& t, reader_type& reader,
 template <ReaderConcept R>
 template <class T>
 auto Decoder<R>::decode_prepared(T& t, DecodeOptions options) -> Error {
-  if constexpr (requires { reader_state_.document_storage = storage_; })
-    reader_state_.document_storage = storage_;
+  // Both reset and a custom cursor can replace the reader state.
+  bind_storage();
   if (detail::reader_error(reader_, reader_state_)) return reader_.error(reader_state_);
   if (!hosq::next_token<ReadPosition::value>(reader_, reader_state_)) [[unlikely]] {
     return with_error_path(reader_.error(reader_state_), reader_, reader_state_, options);
@@ -334,20 +359,23 @@ auto Decoder<R>::decode_prepared(T& t, DecodeOptions options) -> Error {
 template <ReaderConcept R>
 template <class T>
   requires detail::RequiredDecoderAcceptableT<T>
-
 HOSQ_ALWAYS_INLINE auto Decoder<R>::decode_value(T& t, reader_type& reader,
                                                  reader_state_type& reader_state)
     -> detail::ErrorState {
   if (const auto error = detail::reader_error(reader, reader_state); error) return error;
-  return ext::ReaderDispatch<R>{}(reader, reader_state,
-                                  [&](auto* active) HOSQ_ALWAYS_INLINE_ATTR -> auto {
-                                    using Active = std::remove_pointer_t<decltype(active)>;
-                                    if constexpr (std::same_as<Active, R>) {
-                                      return decode_impl(t, *active, reader_state);
-                                    } else {
-                                      return Decoder<Active>::decode_value(t, *active, reader_state);
-                                    }
-                                  });
+  if constexpr (requires { requires ext::ReaderDispatch<R>::template use_single_reader<T>; }) {
+    return decode_impl(t, reader, reader_state);
+  } else {
+    return ext::ReaderDispatch<R>{}(
+        reader, reader_state, [&](auto* active) HOSQ_ALWAYS_INLINE_ATTR -> auto {
+          using Active = std::remove_pointer_t<decltype(active)>;
+          if constexpr (std::same_as<Active, R>) {
+            return decode_impl(t, *active, reader_state);
+          } else {
+            return Decoder<Active>::decode_value(t, *active, reader_state);
+          }
+        });
+  }
 }
 
 template <ReaderConcept R>
@@ -595,7 +623,7 @@ auto Decoder<R>::check_required_members(const detail::MemberBits<N>& seen, reade
 template <ReaderConcept R>
 template <class Field, std::size_t I, std::size_t N>
 inline auto Decoder<R>::NamedMemberHandler<Field, I, N>::operator()() const -> void
-  requires(ReaderTraits<R>::format == Format::json)
+  requires(!inline_member_handler<R>)
 {
   decode_member();
 }
@@ -603,7 +631,7 @@ inline auto Decoder<R>::NamedMemberHandler<Field, I, N>::operator()() const -> v
 template <ReaderConcept R>
 template <class Field, std::size_t I, std::size_t N>
 HOSQ_ALWAYS_INLINE auto Decoder<R>::NamedMemberHandler<Field, I, N>::operator()() const -> void
-  requires(ReaderTraits<R>::format != Format::json)
+  requires(inline_member_handler<R>)
 {
   decode_member();
 }
@@ -639,10 +667,39 @@ template <class Tuple, std::size_t... I>
     Tuple& fields, reader_type& reader, reader_state_type& state,
     detail::MemberBits<sizeof...(I)>& seen, std::index_sequence<I...> index) -> detail::ErrorState {
   NamedMemberState<sizeof...(I)> member_state{reader, state, seen};
-  auto handlers = std::tuple_cat(handlers_for_field_and_aliases<I>(
-      std::get<I>(fields), member_state,
-      std::make_index_sequence<
-          detail::FieldAliases<std::remove_cvref_t<std::tuple_element_t<I, Tuple>>>::count>{})...);
+  // A single indexed callback can use the field tuple directly. Custom
+  // readers with a match_const_key hook retain their original handlers.
+  auto handlers = [&]() -> auto {
+    if constexpr (!detail::tuple_has_aliases_v<Tuple> &&
+                  (detail::ConstKeyEntryT<std::tuple_element_t<I, Tuple>> && ...)) {
+      auto single = [&]<std::size_t J, class Field>(Field& field) -> auto {
+        return meta::make_handler<Field::key_literal>(
+            NamedMemberHandler<Field, J, sizeof...(I)>{field, member_state});
+      };
+      using Callbacks = std::tuple<decltype(single.template operator()<I>(std::get<I>(fields)))...>;
+      if constexpr (
+          requires { requires std::same_as<typename R::indexed_member_reader, R>; } ||
+          !requires(Callbacks& callbacks, NamedKeyScan scan) {
+            reader.match_const_key(state, callbacks, scan, std::false_type{});
+          }) {
+        auto invoke = [&]<std::size_t J>() HOSQ_ALWAYS_INLINE_ATTR -> void {
+          auto& field = std::get<J>(fields);
+          NamedMemberHandler<std::remove_cvref_t<decltype(field)>, J, sizeof...(I)>{field,
+                                                                                    member_state}();
+        };
+        return meta::detail::IndexedHandlers<
+            decltype(invoke), std::remove_cvref_t<std::tuple_element_t<I, Tuple>>::key_literal...>{
+            invoke};
+      } else {
+        return Callbacks{single.template operator()<I>(std::get<I>(fields))...};
+      }
+    } else {
+      return std::tuple_cat(handlers_for_field_and_aliases<I>(
+          std::get<I>(fields), member_state,
+          std::make_index_sequence<detail::FieldAliases<
+              std::remove_cvref_t<std::tuple_element_t<I, Tuple>>>::count>{})...);
+    }
+  }();
   NamedKeyScan scan_key{DecodeContext<void, R>{reader, state}};
   for (;;) {
     if (!hosq::next_token<Expect::next_member_or_end>(reader, state))
@@ -762,7 +819,6 @@ HOSQ_ALWAYS_INLINE auto Decoder<R>::decode_impl(T& object, reader_type& reader,
 
 template <ReaderConcept R, class T>
   requires detail::RequiredDecoderAcceptableT<T>
-
 auto decode_into(T& t, typename R::input_type input, DecodeOptions options) -> Error {
   Decoder<R> decoder;
   return decoder.decode(t, input, options);
@@ -770,7 +826,6 @@ auto decode_into(T& t, typename R::input_type input, DecodeOptions options) -> E
 
 template <ReaderConcept R, class T>
   requires detail::RequiredDecoderAcceptableT<T>
-
 auto parse_value(T& t, typename R::input_type input, DecodeOptions options) -> Error {
   Decoder<R> decoder;
   return decoder.decode_document(t, input, options);

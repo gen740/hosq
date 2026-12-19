@@ -50,20 +50,39 @@
 <tr><th scope="row"><code>doc.read(path)</code></th><td>Document</td><td>Read a binary file. Check the returned <code>std::error_code</code>.</td></tr>
 <tr><th scope="row"><code>doc.read(stream)</code></th><td>Document</td><td>Read from the current position to EOF.</td></tr>
 <tr><th scope="row"><code>doc.assign(input)</code></th><td>Document</td><td>Keep the original text. HOSQ copies it.</td></tr>
-<tr><th scope="row"><code>doc.assign(std::move(input))</code></th><td>Document</td><td>Transfer a string you no longer need. Padding may require a new allocation.</td></tr>
-<tr><th scope="row"><code>doc.borrow(buffer, size)</code></th><td>Caller</td><td>Lend a writable buffer with <a href="#writable-input">space for padding</a>.</td></tr>
+<tr><th scope="row"><code>doc.assign(std::move(input))</code></th><td>Document</td><td>Transfer a string you no longer need. <a href="#move-input">Allow room for padding</a> to avoid reallocating it.</td></tr>
+<tr><th scope="row"><code>doc.borrow(buffer, size)</code></th><td>Caller</td><td>For a DOM only, lend a writable buffer with <a href="#writable-input">space for padding</a>.</td></tr>
 </tbody></table></div>
 <p>Both <code>Dom</code> and <code>StaticDom&lt;N&gt;</code> support <code>assign</code> and <code>borrow</code>. The node limit is independent of input ownership. The fixed DOM uses the exact byte count. Dynamic documents also support <code>read</code> and add 64 bytes of padding to owned input. A read error cancels pending input. Each parse consumes the prepared input and clears the previous result, even on failure.</p>
+<h2 id="move-input">Move a string</h2>
+<p>If you build the input yourself, reserve space for the payload and <code>Doc::padding_bytes</code> <strong>before filling the string</strong>. Keep its size equal to the payload length. A dynamic document appends the zeros during <code>assign</code>.</p>
 <figure class="listing">
-<figcaption><span>Transfer a string into a document</span><span class="language">C++</span></figcaption>
-<pre tabindex="0"><code class="language-cpp">std::string input = <span class="type">R</span><span class="str">"({"</span>id<span class="str">":42})"</span>;
-hosq::<span class="type">Document</span>&lt;&gt; doc;
-doc.<span class="fn">assign</span>(std::move(input));
-<span class="kw">if</span> (hosq::<span class="fn">parse</span>&lt;hosq::json::<span class="type">Reader</span>&lt;&gt;&gt;(doc)) <span class="kw">return</span> 1;
+<figcaption><span>move.cc</span><span class="language">C++</span></figcaption>
+<pre tabindex="0"><code class="language-cpp"><span class="directive">#include</span> <span class="str">&lt;string&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;string_view&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;utility&gt;</span>
+
+<span class="directive">#include</span> <span class="str">&lt;hosq/document.hh&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;hosq/format/json/reader.hh&gt;</span>
+
+<span class="kw">int</span> <span class="fn">main</span>() {
+  <span class="kw">using</span> <span class="type">Doc</span> = hosq::<span class="type">Document</span>&lt;&gt;;
+  <span class="kw">constexpr</span> std::<span class="type">string_view</span> json = <span class="str">R"({"id":42})"</span>;
+
+  std::<span class="type">string</span> input;
+  input.<span class="fn">reserve</span>(json.<span class="fn">size</span>() + Doc::padding_bytes);
+  input.<span class="fn">append</span>(json);
+
+  <span class="type">Doc</span> doc;
+  doc.<span class="fn">assign</span>(std::<span class="fn">move</span>(input));
+  <span class="kw">if</span> (hosq::<span class="fn">parse</span>&lt;hosq::json::<span class="type">Reader</span>&lt;&gt;&gt;(doc)) <span class="kw">return</span> <span class="num">1</span>;
+}
 </code></pre>
 </figure>
+<p>The same rule applies to <code>Document&lt;User&gt;</code>. For an existing string, check <code>input.capacity() - input.size() &gt;= Doc::padding_bytes</code>. If it has less space, appending the padding can reallocate the buffer. Parsing may still allocate storage for the result.</p>
+<p>For a file, <code>doc.read(path)</code> handles padding for you. If you already have a string view, <code>doc.assign(view)</code> copies the bytes and leaves the original untouched.</p>
 <h2 id="writable-input">Borrow a buffer</h2>
-<p>Pass the entire writable buffer and the number of JSON bytes to <code>doc.borrow(buffer, size)</code>. Leave at least <code>Document&lt;&gt;::padding_bytes</code> (64) extra bytes after the JSON. HOSQ fills those bytes with zeros. For a string, use <code>resize</code> to make the suffix writable. <code>reserve</code> alone leaves the size unchanged.</p>
+<p>Use <code>borrow</code> with <code>Document&lt;&gt;</code> or <code>Document&lt;StaticDom&lt;N&gt;&gt;</code>. Pass the entire writable buffer and the number of JSON bytes to <code>doc.borrow(buffer, size)</code>. Leave at least <code>Document&lt;&gt;::padding_bytes</code> (64) extra bytes after the JSON. HOSQ fills those bytes with zeros. For a string, use <code>resize</code> to make the suffix writable. <code>reserve</code> alone leaves the size unchanged.</p>
 <figure class="listing">
 <figcaption><span>Buffer layout</span></figcaption>
 <pre><code>| JSON bytes       | 64 zero bytes | unused space |
@@ -75,17 +94,19 @@ doc.<span class="fn">assign</span>(std::move(input));
 <p><code>compact()</code> rebuilds the tree from reachable nodes and puts live data in owned storage. Use it after many edits or to release a borrowed buffer while keeping the result.</p>
 <figure class="listing">
 <figcaption><span>compact.cc</span><span class="language">C++</span></figcaption>
-<pre tabindex="0"><code class="language-cpp">#include &lt;iostream&gt;
-#include &lt;string&gt;
-#include &lt;hosq/document.hh&gt;
-#include &lt;hosq/format/json/reader.hh&gt;
+<pre tabindex="0"><code class="language-cpp"><span class="directive">#include</span> <span class="str">&lt;iostream&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;string&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;string_view&gt;</span>
 
-<span class="kw">int</span> main() {
+<span class="directive">#include</span> <span class="str">&lt;hosq/document.hh&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;hosq/format/json/reader.hh&gt;</span>
+
+<span class="kw">int</span> <span class="fn">main</span>() {
   hosq::<span class="type">Document</span>&lt;&gt; doc;
   {
-    std::string input = <span class="type">R</span><span class="str">"({"</span>id<span class="str">":42,"</span>note<span class="str">":"</span>first\nsecond<span class="str">"})"</span>;
-    <span class="kw">const auto</span> size = input.size();
-    input.resize(size + hosq::Document&lt;&gt;::padding_bytes);
+    std::<span class="type">string</span> input = <span class="str">R"({"id":42,"note":"first\nsecond"})"</span>;
+    <span class="kw">const auto</span> size = input.<span class="fn">size</span>();
+    input.<span class="fn">resize</span>(size + hosq::<span class="type">Document</span>&lt;&gt;::padding_bytes);
     doc.<span class="fn">borrow</span>(input, size);
     <span class="kw">if</span> (hosq::<span class="fn">parse</span>&lt;hosq::json::<span class="type">Reader</span>&lt;&gt;&gt;(doc)) <span class="kw">return</span> 1;
     doc-&gt;<span class="fn">compact</span>();
@@ -97,9 +118,56 @@ doc.<span class="fn">assign</span>(std::move(input));
 </figure>
 <p>Reacquire all handles and string views after compaction. If you have finished with the tree, <a href="getting-started.html#reload">reset and reuse the document</a> instead.</p>
 <h2 id="capacity">Reserve nodes</h2>
-<p><code>hosq::Document&lt;&gt; doc(128);</code> reserves 128 DOM nodes and grows as needed. <code>hosq::Document&lt;&gt; doc;</code> lets the JSON reader estimate the starting capacity. Each 16-byte node represents a key, a value or a container. After parsing, use <code>doc-&gt;node_capacity()</code> to inspect the current reservation.</p>
+<p><code>hosq::Document&lt;&gt; doc;</code> chooses an initial capacity automatically. On a fresh document, <code>assign(view)</code> can put the document state, input copy and initial nodes in one allocation. Larger documents keep nodes in a separate buffer that can grow without moving the input.</p>
+<p>If you know the typical size of your tree, <code>hosq::Document&lt;&gt; doc(128);</code> reserves 128 nodes. Each key, value or container takes one 16-byte node. Check <code>doc-&gt;node_capacity()</code> after parsing.</p>
+<p>For repeated reads, finish using the current views and call <code>doc.reset()</code> before the next <code>assign</code>. This lets the document reuse both buffers. Assigning while a result is still live keeps its bytes intact and can require another allocation. Readers may also allocate temporary storage.</p>
+<h2 id="reuse">Reuse a document and output string</h2>
+<p><code>reset()</code> destroys the old values and rewinds the arena. The next read can reuse space for arrays and the YAML event tape. Escaped YAML text can reuse a separate buffer. Larger inputs, a different allocation order and owning fields may still allocate.</p>
+<p>A required field such as <code>Field&lt;"labels", t::Mapping&lt;t::String, t::String&gt;&gt;</code> in a standard-layout root object can reuse its entry vector. Keys and values are views and expire on reset. Moving the vector out transfers its capacity to the caller. Destroy the document to release its retained storage.</p>
+<p>When you write a dynamic document in the same format, HOSQ can use the input length to reserve space in an empty output string. Edits can make the output larger. Call <code>output.clear()</code> before the next write to reuse its capacity.</p>
+<p>Keep both objects outside the loop. Print each result before clearing the string and finish using the document’s views before resetting it.</p>
+<figure class="listing">
+<figcaption><span>reuse.cc</span><span class="language">C++</span></figcaption>
+<pre tabindex="0"><code class="language-cpp"><span class="directive">#include</span> <span class="str">&lt;array&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;iostream&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;string&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;string_view&gt;</span>
+
+<span class="directive">#include</span> <span class="str">&lt;hosq/document.hh&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;hosq/format/json/reader.hh&gt;</span>
+<span class="directive">#include</span> <span class="str">&lt;hosq/format/json/writer.hh&gt;</span>
+
+<span class="kw">namespace</span> t = hosq::types;
+
+<span class="kw">struct</span> <span class="type">Menu</span> {
+  hosq::<span class="type">Field</span>&lt;<span class="str">"labels"</span>, t::<span class="type">Mapping</span>&lt;t::<span class="type">String</span>, t::<span class="type">String</span>&gt;&gt; labels;
+};
+
+<span class="kw">int</span> <span class="fn">main</span>() {
+  <span class="kw">constexpr</span> std::<span class="type">array</span>&lt;std::<span class="type">string_view</span>, <span class="num">2</span>&gt; inputs{
+      <span class="str">R"({"labels":{"save":"Save"}})"</span>, <span class="str">R"({"labels":{"save":"Enregistrer"}})"</span>};
+  hosq::<span class="type">Document</span>&lt;<span class="type">Menu</span>&gt; doc;
+  std::<span class="type">string</span> output;
+  <span class="kw">for</span> (<span class="kw">auto</span> input : inputs) {
+    doc.<span class="fn">reset</span>();
+    doc.<span class="fn">assign</span>(input);
+    <span class="kw">if</span> (hosq::<span class="fn">parse</span>&lt;hosq::json::<span class="type">Reader</span>&lt;&gt;&gt;(doc)) <span class="kw">return</span> <span class="num">1</span>;
+    output.<span class="fn">clear</span>();
+    <span class="kw">if</span> (hosq::<span class="fn">dump</span>&lt;hosq::json::<span class="type">Writer</span>&lt;&gt;&gt;(doc, output)) <span class="kw">return</span> <span class="num">1</span>;
+    std::cout &lt;&lt; output &lt;&lt; <span class="str">'\n'</span>;
+  }
+}
+</code></pre>
+</figure>
+<h3 id="flexbuffers-storage">FlexBuffers writer storage</h3>
+<p>Keep the document and output string between calls. Use <code>output.clear()</code> to keep the string’s capacity, then call <code>hosq::dump&lt;hosq::flexbuffers::Writer&lt;&gt;&gt;(doc, output)</code>. Passing <code>*doc</code> or <code>doc.view()</code> gives the writer only the value.</p>
+<p>Both typed documents and <code>Document&lt;&gt;</code> keep temporary storage for pending values and sorting map keys across writes and resets. Larger inputs or edits can require more space. Destroying the document releases its retained storage.</p>
+<p>The <a href="https://gen740.github.io/hosq-bench/#heap">allocation tables</a> show calls and requested bytes for first and repeated writes.</p>
+<h3 id="yaml-storage">YAML storage</h3>
+<p>For YAML, the default reader can build a <code>Document&lt;&gt;</code> directly in the node buffer. It decodes simple escapes in place after validating the document. Folded text can reuse the DOM byte arena. Tags, aliases and duplicate-key checks use an intermediate event stream and may allocate even after <code>reset()</code>.</p>
 <p>For a hard limit, see <a href="zero-allocation.html">StaticDom and zero allocation</a>.</p>
 <h2 id="lifetime">Lifetime</h2>
+<p>With built-in JSON fields, a <code>types::String</code> view can point into the document’s own input even when the text contains escapes. The direct reader validates the document before decoding those strings in place. Passing a <code>std::string_view</code> to <code>assign</code> leaves your original bytes untouched.</p>
 <p>Moving a dynamic document transfers ownership and keeps existing views valid. Reset, reparse and destruction invalidate them. Copying a struct that contains a view copies the view, so keep the document alive or copy the text into a string.</p>
 <p><strong>Thread safety.</strong> A DOM is not thread-safe. Even a read through a <code>const</code> reference, <code>DomView</code> or <code>DomRef</code> can decode a string in place. Synchronize all access to a shared document or use independent documents with separate writable buffers. The same rule applies to reader and writer instances.</p>
     </main>
@@ -107,9 +175,11 @@ doc.<span class="fn">assign</span>(std::move(input));
       <p class="nav-label">On this page</p>
       <ul>
         <li><a href="#input">Choose the input owner</a></li>
+        <li><a href="#move-input">Move a string</a></li>
         <li><a href="#writable-input">Borrow a buffer</a></li>
         <li><a href="#compact">Compact the DOM</a></li>
         <li><a href="#capacity">Reserve nodes</a></li>
+        <li><a href="#reuse">Reuse storage</a></li>
         <li><a href="#lifetime">Lifetime</a></li>
       </ul>
     </nav></aside>

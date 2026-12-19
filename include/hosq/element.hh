@@ -24,10 +24,13 @@ namespace hosq {
 
 namespace detail {
 
+template <class Pipeline, class Context = PipelineDecodeAnalysisContext>
+using decoder_analysis_t =
+    pipeline_analysis_t<PipelineVerificationMode::at_most_one_storage, Context, void, Pipeline>;
+
 template <auto Decoder>
-using elem_storage_t = pipeline_storage_t<
-    pipeline_analysis_t<PipelineVerificationMode::at_most_one_storage, PipelineDecodeAnalysisContext,
-                        void, std::remove_cvref_t<decltype(Decoder)>>>;
+using elem_storage_t =
+    pipeline_storage_t<decoder_analysis_t<std::remove_cvref_t<decltype(Decoder)>>>;
 
 template <class T, class Pipeline>
 struct ElemStorage {
@@ -39,6 +42,9 @@ struct ElemStorage {
  private:
   [[no_unique_address]] T value_{};
 };
+
+template <class Element, class Context>
+HOSQ_ALWAYS_INLINE auto invoke_stored_decoder(Context& ctx);
 
 /// Ordinary execution cannot erase the matching effect, even when a concrete
 /// reader/context changes a pipeline's terminal from its analysis result.
@@ -74,11 +80,8 @@ struct Elem<Decoder, Encoder>
   using decoder_type = std::remove_cvref_t<decltype(Decoder)>;
   using encoder_type = std::remove_cvref_t<decltype(Encoder)>;
 
-  using decoder_info =
-      detail::pipeline_analysis_t<detail::PipelineVerificationMode::at_most_one_storage,
-                                  detail::PipelineDecodeAnalysisContext, void, decoder_type>;
-
-  using storage_type = detail::elem_storage_t<Decoder>;
+  using decoder_info = detail::decoder_analysis_t<decoder_type>;
+  using storage_type = detail::pipeline_storage_t<decoder_info>;
   using decoder_terminal = detail::pipeline_terminal_t<decoder_info>;
 
   static_assert(!(std::same_as<decoder_terminal, void> &&
@@ -129,34 +132,13 @@ struct Elem<Decoder, Encoder>
 
   template <ReaderConcept R, TryPhase Phase>
   HOSQ_ALWAYS_INLINE auto decode(DecodeContext<storage_type, R, Phase>& ctx) {
-    using context_type = DecodeContext<storage_type, R, Phase>;
-    static constexpr bool use_const = decoder_const_invokable<context_type>;
-    using active_context = std::conditional_t<use_const, const context_type, context_type>;
-    using actual_decoder_info =
-        detail::pipeline_analysis_t<detail::PipelineVerificationMode::at_most_one_storage,
-                                    active_context, void, decoder_type>;
-
-    using actual_decoder_terminal = detail::pipeline_terminal_t<actual_decoder_info>;
-    static_assert(
-        std::same_as<actual_decoder_terminal, void> || detail::MatchResultT<actual_decoder_terminal>,
-        "Decoder pipeline must have a terminal type of void or MatchResult "
-        "for this Reader/Context");
-    if constexpr (use_const) {
-      const auto& cctx = ctx;
-      return detail::StoredDecoder<decoder_type>::invoke(cctx);
-    } else {
-      return detail::StoredDecoder<decoder_type>::invoke(ctx);
-    }
+    return detail::invoke_stored_decoder<Elem>(ctx);
   }
 
   template <ReaderConcept R, TryPhase Phase>
     requires(decoder_const_invokable<DecodeContext<storage_type, R, Phase>>)
   HOSQ_ALWAYS_INLINE auto decode(const DecodeContext<storage_type, R, Phase>& ctx) {
-    using Terminal = typename decoder_type::template final_output_type<
-        void, const DecodeContext<storage_type, R, Phase>>;
-    static_assert(std::same_as<Terminal, void> || detail::MatchResultT<Terminal>,
-                  "decoder terminals must be void or MatchResult; bool is data");
-    return detail::StoredDecoder<decoder_type>::invoke(ctx);
+    return detail::invoke_stored_decoder<Elem>(ctx);
   }
 
   template <WriterConcept W>
@@ -196,8 +178,20 @@ constexpr auto as_tuple(const T&) = delete;
 
 namespace hosq::detail {
 
-template <class Replacement>
-concept BuiltinEncoder = std::same_as<typename Replacement::default_pipeline, Replacement>;
+// A field and a freshly allocated container slot must select the same
+// context overload. Verify the terminal again for this concrete reader.
+template <class Element, class Context>
+HOSQ_ALWAYS_INLINE auto invoke_stored_decoder(Context& ctx) {
+  using Decoder = typename Element::decoder_type;
+  using Active =
+      std::conditional_t<Element::template decoder_const_invokable<Context>, const Context, Context>;
+  using Terminal = pipeline_terminal_t<decoder_analysis_t<Decoder, Active>>;
+  static_assert(std::same_as<Terminal, void> || MatchResultT<Terminal>,
+                "Decoder pipeline must have a terminal type of void or MatchResult "
+                "for this Reader/Context");
+  Active& active = ctx;
+  return StoredDecoder<Decoder>::invoke(active);
+}
 
 template <class Pipe>
 inline constexpr bool standard_encoder = false;

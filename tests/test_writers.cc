@@ -3,6 +3,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
@@ -16,6 +17,7 @@
 
 #include "hosq/format/bson/reader.hh"
 #include "hosq/format/bson/writer.hh"
+#include "hosq/format/cbor/writer.hh"
 #include "hosq/format/json/reader.hh"
 #include "hosq/format/json/writer.hh"
 #include "hosq/format/msgpack/reader.hh"
@@ -61,6 +63,31 @@ struct EncodeValue<msgpack::Writer<7, 4096>> {
   template <class T>
   auto operator()(const T&, msgpack::Writer<7, 4096>&) const -> bool {
     return false;
+  }
+};
+
+template <>
+struct EncodePipeline<msgpack::Writer<77>, std::remove_cv_t<decltype(encode::value)>> {
+  static auto encode(const int& value, msgpack::Writer<77>& writer) -> void {
+    (void)writer.write_number(value + 1);
+  }
+};
+
+template <>
+struct EncodePipeline<msgpack::Writer<78>, std::remove_cv_t<decltype(encode::value)>> {
+  static auto encode(const std::string& value, msgpack::Writer<78>& writer) -> void {
+    (void)writer.write_string(value + "!");
+  }
+};
+
+template <>
+struct EncodeValue<cbor::Writer<77>> {
+  template <class T>
+  auto operator()(const T& value, cbor::Writer<77>& writer) const -> bool {
+    if constexpr (std::same_as<T, int>)
+      return writer.write_number(value + 1);
+    else
+      return ::hosq::detail::encode_native_value(value, writer);
   }
 };
 
@@ -144,6 +171,29 @@ auto expect_wire(const T& value, const std::string& expected) -> void {
   const auto writer_error = hosq::dump<W>(value, output);
   ASSERT_FALSE(writer_error) << writer_error.detail;
   EXPECT_EQ(output, expected);
+}
+
+TEST(EncodeFormats, DirectDocumentsRespectCustomPipelinesAndValueAdapters) {
+  Child row;
+  *row.n = 41;
+  expect_wire<msgpack::Writer<77>>(row, octets({0x81, 0xa1, 'n', 42}));
+  expect_wire<cbor::Writer<77>>(row, octets({0xa1, 0x61, 'n', 0x18, 42}));
+}
+
+TEST(EncodeFormats, NestedArrayRespectsCustomItemEncoding) {
+  struct Values {
+    hosq::Field<"a", cursor_test::List<Number<int>>> items;
+  } row;
+
+  *row.items = {1, 2};
+  expect_wire<msgpack::Writer<77>>(row, octets({0x81, 0xa1, 'a', 0x92, 2, 3}));
+  expect_wire<cbor::Writer<77>>(row, octets({0xa1, 0x61, 'a', 0x82, 2, 3}));
+}
+
+TEST(EncodeFormats, StringMappingRespectsCustomKeyAndValueEncoding) {
+  types::Mapping<cursor_test::Text, cursor_test::Text> pairs;
+  pairs.value().emplace_back("a", "b");
+  expect_wire<msgpack::Writer<78>>(pairs, octets({0x81, 0xa2, 'a', '!', 0xa2, 'b', '!'}));
 }
 
 TEST(EncodeFormats, DerivedJsonWriterReceivesConstantKeyAndStringValue) {

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "hosq/format/json/reader.hh"
 #include "hosq/hosq.hh"
@@ -56,6 +57,74 @@ TEST(JsonTypedRecords, DocumentRetainsCompactRowText) {
   }
 }
 
+TEST(JsonTypedRecords, WhitespaceAroundRowsAndValues) {
+  hosq::Document<Records> doc;
+  constexpr auto input = R"({ "items" : [
+    {"id": 1,"name": "a\nb","value": 1.5,"ok": true} ,
+    {"ok": false, "id": 2, "name":"x", "value": 2}
+  ] })";
+  ASSERT_FALSE(read<R>(doc, input));
+  ASSERT_EQ(doc->items->size(), 2u);
+  EXPECT_EQ(*doc->items->front().name, "a\nb");
+  EXPECT_EQ(*doc->items->back().id, 2);
+  ASSERT_FALSE(read<R>(doc, R"({"items": [ ] })"));
+  EXPECT_TRUE(doc->items->empty());
+  EXPECT_TRUE(read<R>(doc, R"({"items": [ {"id":1,"name":"x","value":1,"ok":true}, ] })"));
+}
+
+TEST(JsonTypedRecords, EscapedViewsSurviveMoveAndInputReuse) {
+  for (std::size_t lane = 0; lane < 16; ++lane) {
+    std::string raw(lane, 'x');
+    std::string expected = raw;
+    for (char code : std::string_view("\"\\/bfnrt")) {
+      raw += std::string("\\") + code + std::string(14, 'a');
+    }
+    for (char c : std::string_view("\"\\/\b\f\n\r\t")) expected += c + std::string(14, 'a');
+    raw += R"(\n\t\\\u0000\uD83D\uDE00)" + std::string(8192, 'y');
+    expected += "\n\t\\";
+    expected.push_back('\0');
+    expected += "😀" + std::string(8192, 'y');
+    std::string input = R"({"items":[{"id":1,"name":"anchor","value":1,"ok":true},)"
+                        R"({"id":2,"na\u006de":")";
+    const auto distance = input.size() - input.find("anchor");
+    input += raw + R"(","value":2,"ok":false}]})";
+    hosq::Document<Records> doc;
+    ASSERT_FALSE(read<R>(doc, input));
+    auto moved = std::move(doc);
+    ASSERT_EQ(moved->items->size(), 2u);
+    auto first = *moved->items->front().name;
+    auto last = *moved->items->back().name;
+    EXPECT_NE(input.find(raw), std::string::npos);
+    input.assign(input.size(), 'x');
+    EXPECT_EQ(first, "anchor");
+    EXPECT_EQ(last, expected);
+    // Only the direct reader commits escapes in place. The generic pipeline
+    // keeps the wire intact for readers that can revisit an earlier token.
+    if constexpr (hosq::detail::use_fast_paths) {
+      EXPECT_EQ(static_cast<const void*>(last.data()),
+                static_cast<const void*>(first.data() + distance));
+    }
+  }
+}
+
+TEST(JsonTypedRecords, LateErrorPreservesOriginalOffsetsAndPath) {
+  std::string wire = R"({"items":[)";
+  for (int i = 0; i < 20; ++i) wire += R"({"id":1,"name":"a\n\"b","value":1,"ok":true},)";
+  wire += R"({"id":2,"name":"bad\q","value":1,"ok":false}]})";
+  hosq::Document<Records> doc;
+  auto error = read<Strict>(doc, wire);
+  ASSERT_TRUE(error);
+  EXPECT_FALSE(doc);
+  ASSERT_FALSE(error.path.empty());
+  for (auto pos = wire.find("a\\n"); pos != std::string::npos; pos = wire.find("a\\n", pos + 6))
+    wire.replace(pos, 6, "abcdef");
+  auto plain = read<Strict>(doc, wire);
+  ASSERT_TRUE(plain);
+  EXPECT_EQ(error.code, plain.code);
+  EXPECT_EQ(error.offset, plain.offset);
+  EXPECT_EQ(error.path, plain.path);
+}
+
 TEST(JsonTypedRecords, LateMismatchUsesNormalRules) {
   std::string prefix = R"({"items":[)";
   for (int i = 0; i < 16; ++i) prefix += R"({"id":1,"name":"abc","value":0,"ok":true},)";
@@ -82,6 +151,50 @@ TEST(JsonTypedRecords, LateMismatchUsesNormalRules) {
   auto err =
       read<Strict>(strict, prefix + R"({"id":2,"name":"x","value":1,"ok":true,"\u0069d":3}]})");
   EXPECT_EQ(err.code, hosq::ErrorCode::duplicate_member);
+}
+
+TEST(JsonTypedRecords, NestedNumericViewsSurviveSiblingGrowth) {
+  using Points = t::Array<t::Array<t::Float64>>;
+
+  struct Shape {
+    hosq::Field<"first", Points> first;
+    hosq::Field<"second", Points> second;
+    hosq::Field<"last", Points> last;
+  };
+
+  std::string input = R"({"first":[[],[1],[2,3],[4,5,6],[7,8,9,10],[11,12,13,14,15]],"second":[)";
+  for (int i = 0; i < 1024; ++i) input += "[" + std::to_string(i) + ",-0.25],";
+  input += R"([1024,0]],"last":[]})";
+
+  hosq::Document<Shape> doc;
+  ASSERT_FALSE(read<R>(doc, input));
+  auto moved = std::move(doc);
+  ASSERT_EQ(moved->first->size(), 6u);
+  int value = 1;
+  for (std::size_t n = 0; n < moved->first->size(); ++n) {
+    const auto row = (*moved->first)[n];
+    ASSERT_EQ(row.size(), n);
+    for (auto x : row) EXPECT_EQ(x, value++);
+  }
+  ASSERT_EQ(moved->second->size(), 1025u);
+  for (std::size_t n = 0; n < moved->second->size(); ++n) {
+    const auto point = (*moved->second)[n];
+    ASSERT_EQ(point.size(), 2u);
+    EXPECT_EQ(point[0], n);
+    EXPECT_EQ(point[1], n == 1024 ? 0.0 : -0.25);
+  }
+  EXPECT_TRUE(moved->last->empty());
+
+  for (auto bad : {"[1,2,3,4,]", "[1,2,3,4,5,]", "[1,2,3,4e+]"}) {
+    auto wire = std::string(R"({"first":[[1,2]],"second":[)") + bad + R"(],"last":[]})";
+    hosq::Document<Shape> reference;
+    auto err = read<R>(doc, wire);
+    auto expected = read<Strict>(reference, wire);
+    ASSERT_TRUE(err);
+    EXPECT_EQ(err.code, expected.code);
+    EXPECT_EQ(err.offset, expected.offset);
+    EXPECT_EQ(err.path, expected.path);
+  }
 }
 
 TEST(JsonTypedRecords, NumericDelimitersAndLongFractions) {

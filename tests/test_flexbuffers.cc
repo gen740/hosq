@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "hosq/format/flexbuffers/reader.hh"
@@ -32,6 +36,46 @@ struct FlexRecord {
               Elem<scan::object | decode::to<FlexPayload> | store::assign, encode::value>>
       payload;
 };
+
+TEST(FlexBuffersWriter, ReusedWorkspaceSurvivesLimitsAndDocumentMoves) {
+  using Writer = flexbuffers::Writer<>;
+  using Limited = flexbuffers::Writer<64, 128>;
+  FlexRecord src;
+  *src.id = 7;
+  *src.payload->values = std::vector<std::int64_t>(512, 17);
+  std::string wire;
+  ASSERT_FALSE(dump<Writer>(src, wire));
+
+  Document<> tree;
+  tree.assign(std::string_view(wire));
+  ASSERT_FALSE(parse<flexbuffers::Reader<>>(tree));
+  std::string expected;
+  ASSERT_FALSE(dump<Writer>(tree.view(), expected));
+  std::string bounded;
+  const auto reference = dump<Limited>(tree.view(), bounded);
+  ASSERT_TRUE(reference);
+  std::string out;
+  ASSERT_FALSE(dump<Writer>(tree, out));
+  EXPECT_EQ(out, expected);
+  out.clear();
+  const auto error = dump<Limited>(tree, out);
+  EXPECT_EQ(error.code, reference.code);
+  EXPECT_EQ(error.offset, reference.offset);
+  EXPECT_EQ(out, bounded);
+
+  Document<> moved;
+  moved = std::move(tree);
+  // A pending replacement must not invalidate the published tree or get
+  // overwritten by the encoder's workspace.
+  moved.assign(std::string_view(wire));
+  out.clear();
+  ASSERT_FALSE(dump<Writer>(moved, out));
+  EXPECT_EQ(out, expected);
+  ASSERT_FALSE(parse<flexbuffers::Reader<>>(moved));
+  out.clear();
+  ASSERT_FALSE(dump<Writer>(moved, out));
+  EXPECT_EQ(out, expected);
+}
 
 TEST(FlexBuffersWriter, RoundTripsStructuredRecordsAndUnsortedKeys) {
   cursor_test::List<Elem<scan::object | decode::to<FlexRecord> | store::assign, encode::value>> src;
@@ -101,6 +145,73 @@ TEST(FlexBuffersReader, ProjectionSkipsUnknownNestedInConstantTime) {
   EXPECT_TRUE(hosq::detail::parse_value<flexbuffers::Reader<>>(proj, ""));
 }
 
+TEST(FlexBuffersReader, TypedVectorsShareLayoutAcrossRootAndMapValues) {
+  using namespace std::string_view_literals;
+  using Values = cursor_test::List<types::Int32>;
+  using Tree = Elem<decode::dom | store::assign, encode::dom>;
+
+  struct Row {
+    Field<"a", Values> a;
+  };
+
+  // Int2, Int3 and Int4 omit the count. VectorInt stores it immediately
+  // before the payload. Neither representation has a type table.
+  for (const unsigned count : {2u, 3u, 4u}) {
+    const std::vector<int> values{-1, 2, 3, 4};
+    const std::vector<int> expected(values.begin(), values.begin() + count);
+    for (const auto type : {11u, 16u + 3 * (count - 2)}) {
+      SCOPED_TRACE(type);
+      const auto packed = static_cast<char>(type << 2);
+      std::string payload;
+      if (type == 11) payload += static_cast<char>(count);
+      payload.append("\xff\x02\x03\x04", count);
+      const auto root = payload + static_cast<char>(count) + packed + '\x01';
+      Values direct;
+      ASSERT_FALSE(hosq::detail::parse_value<flexbuffers::Reader<>>(direct, root));
+      EXPECT_EQ(direct.value(), expected);
+      Tree tree;
+      ASSERT_FALSE(hosq::detail::parse_value<flexbuffers::Reader<>>(tree, root));
+      ASSERT_EQ(tree.value().size(), count);
+      for (unsigned i = 0; i < count; ++i) EXPECT_EQ(tree.value()[i].as<int>(), expected[i]);
+
+      // One key and a map header put the value slot seven bytes after the vector.
+      auto map = payload;
+      map += "a\0\x01\x03\x01\x01\x01"sv;
+      map += static_cast<char>(count + 7);
+      map += packed;
+      map += "\x02\x24\x01"sv;
+      Row row;
+      ASSERT_FALSE(hosq::detail::parse_value<flexbuffers::Reader<>>(row, map));
+      EXPECT_EQ(*row.a, expected);
+      ASSERT_FALSE(hosq::detail::parse_value<flexbuffers::Reader<>>(tree, map));
+      ASSERT_EQ(tree.value()["a"].size(), count);
+      for (unsigned i = 0; i < count; ++i) EXPECT_EQ(tree.value()["a"][i].as<int>(), expected[i]);
+    }
+  }
+}
+
+TEST(FlexBuffersReader, ContainerHeadersPreserveFailureClassification) {
+  using namespace std::string_view_literals;
+  auto check = [](std::string_view wire, ErrorCode code, std::string_view detail) -> void {
+    flexbuffers::Reader<> reader;
+    flexbuffers::Reader<>::state_type state;
+    reader.reset(state, wire);
+    EXPECT_FALSE(reader.next_token(state));
+    EXPECT_EQ(reader.error(state).code, code);
+    EXPECT_EQ(reader.error(state).detail, detail);
+    EXPECT_TRUE(state.flex_frames.empty());
+  };
+  check("\x01\x24\x01"sv, ErrorCode::invalid_length, "invalid FlexBuffers map");
+  check("\x01\x01\x00\x00\x24\x01"sv, ErrorCode::invalid_length,
+        "invalid FlexBuffers map keys vector");
+  check("\x00\x03\x00\x00\x24\x01"sv, ErrorCode::invalid_type_marker,
+        "invalid FlexBuffers map key width");
+  check("\x00\x01\x02\x00\x24\x01"sv, ErrorCode::invalid_length,
+        "FlexBuffers map length exceeds buffer");
+  check("\x00\x28\x01"sv, ErrorCode::invalid_length, "invalid FlexBuffers vector");
+  check("\x02\x00\x28\x01"sv, ErrorCode::invalid_length, "FlexBuffers vector length exceeds buffer");
+}
+
 TEST(FlexBuffersReader, VariableSignedArrayBulkAndMixedFallback) {
   struct Doc {
     hosq::Field<"a", cursor_test::List<types::Int32>> a;
@@ -161,6 +272,170 @@ TEST(FlexBuffersReader, ShortAndWideSignedArraysPreserveBounds) {
   }
 }
 
+TEST(FlexBuffersReader, NestedRealPairsKeepWidthsTypesAndSiblingLinks) {
+  std::string wire;
+  flexbuffers::Writer<> writer(wire);
+  auto token = [&](TokenType type) -> void {
+    ASSERT_TRUE(writer.write({0, type, 0}).empty());
+    ASSERT_FALSE(writer.error());
+  };
+  token(TokenType::ArrayBegin);
+  for (double x : {1.5, 0.1}) {
+    token(TokenType::ArrayBegin);
+    ASSERT_TRUE(writer.write_number(x));
+    ASSERT_TRUE(writer.write_number(-0.0));
+    token(TokenType::ArrayEnd);
+  }
+  token(TokenType::ArrayBegin);
+  ASSERT_TRUE(writer.write_number(0.1));
+  ASSERT_TRUE(writer.write_number(-2));
+  token(TokenType::ArrayEnd);
+  ASSERT_TRUE(writer.write_number(7));
+  token(TokenType::ArrayEnd);
+  token(TokenType::End);
+
+  Document<> doc;
+  doc.assign(std::string_view(wire));
+  ASSERT_FALSE(parse<flexbuffers::Reader<>>(doc));
+  const auto root = doc.view();
+  ASSERT_EQ(root.size(), 4u);
+  EXPECT_EQ(root[0][0].as<double>(), 1.5);
+  EXPECT_EQ(root[1][0].as<double>(), 0.1);
+  for (auto i : {0, 1}) {
+    EXPECT_EQ(root[i].size(), 2u);
+    const auto zero = root[i][1].as<double>();
+    EXPECT_EQ(zero, 0.0);
+    EXPECT_TRUE(std::signbit(zero.value_or(0.0)));
+  }
+  EXPECT_EQ(root[2][0].as<double>(), 0.1);
+  EXPECT_EQ(root[2][1].as<int>(), -2);
+  EXPECT_EQ(root[3].as<int>(), 7);
+
+  Document<> shallow;
+  shallow.assign(std::string_view(wire));
+  EXPECT_TRUE(parse<flexbuffers::Reader<1>>(shallow));
+}
+
+TEST(FlexBuffersReader, NestedRealVectorsCheckEveryTagBeforePublishing) {
+  // Exercise complete groups of eight tags and the last partial group.
+  for (const int mixed : {-1, 7, 8, 16}) {
+    SCOPED_TRACE(mixed);
+    std::string wire;
+    flexbuffers::Writer<> writer(wire);
+    auto token = [&](TokenType type) -> void { ASSERT_TRUE(writer.write({0, type, 0}).empty()); };
+    token(TokenType::ArrayBegin);
+    for (double value : {1.5, 0.1}) {
+      token(TokenType::ArrayBegin);
+      for (int i = 0; i < 17; ++i) {
+        if (i == mixed && value == 0.1) {
+          ASSERT_TRUE(writer.write_number(i));
+        } else {
+          ASSERT_TRUE(writer.write_number(i ? value : -0.0));
+        }
+      }
+      token(TokenType::ArrayEnd);
+    }
+    token(TokenType::ArrayEnd);
+    token(TokenType::End);
+    Document<types::Array<types::Array<types::Float64>>> doc;
+    doc.assign(wire);
+    const auto error = parse<flexbuffers::Reader<>>(doc);
+    if (mixed >= 0) {
+      EXPECT_EQ(error.code, ErrorCode::type_mismatch);
+      EXPECT_FALSE(doc);
+      continue;
+    }
+    ASSERT_FALSE(error);
+    const auto rows = doc->value();
+    ASSERT_EQ(rows.size(), 2u);
+    for (auto row : rows) {
+      ASSERT_EQ(row.size(), 17u);
+      EXPECT_TRUE(std::signbit(row.front()));
+    }
+    EXPECT_EQ(rows[0].back(), 1.5);
+    EXPECT_EQ(rows[1].back(), 0.1);
+  }
+}
+
+template <class Text = types::String>
+struct FlexText {
+  Field<"a", types::Array<Text>> items;
+  Field<"m", types::Mapping<types::String, Text>> messages;
+  Field<"z", types::Int32> tail;
+};
+
+TEST(FlexBuffersReader, TextContainersPreserveViewsAndReplayErrors) {
+  using namespace std::string_view_literals;
+  std::string wire;
+  flexbuffers::Writer<> writer(wire);
+  auto token = [&](TokenType type) -> void { ASSERT_TRUE(writer.write({0, type, 0}).empty()); };
+  token(TokenType::ObjectBegin);
+  ASSERT_TRUE(writer.write_string("a"));
+  token(TokenType::ArrayBegin);
+  ASSERT_TRUE(writer.write_string(""));
+  ASSERT_TRUE(writer.write_string("array"));
+  token(TokenType::ArrayEnd);
+  ASSERT_TRUE(writer.write_string("m"));
+  token(TokenType::ObjectBegin);
+  for (auto key : {""sv, "same"sv, "same"sv, "12345678語"sv, "1234567890123456x"sv}) {
+    ASSERT_TRUE(writer.write_string(key));
+    ASSERT_TRUE(writer.write_string(key.empty() ? ""sv : "a\0b"sv));
+  }
+  token(TokenType::ObjectEnd);
+  ASSERT_TRUE(writer.write_string("z"));
+  ASSERT_TRUE(writer.write_number(42));
+  token(TokenType::ObjectEnd);
+  token(TokenType::End);
+
+  Document<FlexText<>> doc;
+  for (int pass = 0; pass < 2; ++pass) {
+    doc.reset();
+    doc.assign(wire);
+    ASSERT_FALSE(parse<flexbuffers::Reader<>>(doc));
+    ASSERT_EQ(doc->items->size(), 2u);
+    EXPECT_EQ(doc->items->front().data(), nullptr);
+    EXPECT_EQ(doc->items->back(), "array");
+    const auto& entries = doc->messages.entries();
+    ASSERT_EQ(entries.size(), 5u);
+    EXPECT_EQ(entries.front().first.data(), nullptr);
+    EXPECT_EQ(entries.front().second.data(), nullptr);
+    EXPECT_EQ(entries[1].first, "1234567890123456x");
+    EXPECT_EQ(entries[2].first, "12345678語");
+    EXPECT_EQ(entries[3].first, "same");
+    EXPECT_EQ(entries[4].first, "same");
+    EXPECT_EQ(entries[4].second, "a\0b"sv);
+    EXPECT_EQ(*doc->tail, 42);
+  }
+
+  using Validated =
+      Elem<scan::scalar | decode::string_source | validate::utf8 | store::assign, encode::value>;
+  using Trusted = flexbuffers::Reader<flexbuffers::ParseOption().check_utf8(false)>;
+  Document<FlexText<Validated>> reference;
+  for (auto text : {"array"sv, "a\0b"sv, "語"sv, "x"sv}) {
+    SCOPED_TRACE(text);
+    auto bad = wire;
+    const auto pos = bad.rfind(text);
+    ASSERT_NE(pos, std::string::npos);
+    bad[pos] = static_cast<char>(0xff);
+    doc.assign(bad);
+    reference.assign(bad);
+    const auto actual = parse<flexbuffers::Reader<>>(doc);
+    const auto expected = parse<flexbuffers::Reader<>>(reference);
+    ASSERT_EQ(expected.code, ErrorCode::invalid_utf8);
+    EXPECT_EQ(actual.code, expected.code);
+    EXPECT_EQ(actual.offset, expected.offset);
+    EXPECT_EQ(actual.path, expected.path);
+    EXPECT_EQ(actual.detail, expected.detail);
+    EXPECT_FALSE(doc);
+    doc.assign(bad);
+    ASSERT_FALSE(parse<Trusted>(doc));
+    if (text == "array" || text == "a\0b"sv) {
+      reference.assign(bad);
+      EXPECT_EQ(parse<Trusted>(reference).code, ErrorCode::invalid_utf8);
+    }
+  }
+}
+
 TEST(FlexBuffersReader, MixedIntegerTagsContinueAfterSignedQuartet) {
   std::string raw;
   flexbuffers::Writer<> writer(raw);
@@ -202,6 +477,27 @@ TEST(FlexBuffersWriter, BulkSignedArrayMatchesElementwiseWireAtAllWidths) {
     ASSERT_TRUE(b.write({0, TokenType::End, 0}).empty());
     EXPECT_EQ(bulk, scalar);
   }
+}
+
+TEST(FlexBuffersWriter, FloatingArraysMatchElementwiseWireWithMixedWidths) {
+  auto check = []<class T>(const std::vector<T>& values) -> void {
+    std::string bulk, scalar;
+    flexbuffers::Writer<> a(bulk), b(scalar);
+    ASSERT_TRUE(a.write_number_array(std::span<const T>(values)));
+    ASSERT_TRUE(a.write({0, TokenType::End, 0}).empty());
+    ASSERT_TRUE(b.write({0, TokenType::ArrayBegin, 0}).empty());
+    for (T value : values) ASSERT_TRUE(b.write_number(value));
+    ASSERT_TRUE(b.write({0, TokenType::ArrayEnd, 0}).empty());
+    ASSERT_TRUE(b.write({0, TokenType::End, 0}).empty());
+    EXPECT_EQ(bulk, scalar);
+  };
+  check(std::vector<double>{});
+  check(std::vector<float>{0.0F, -0.0F, 3.5F, std::numeric_limits<float>::infinity()});
+  check(std::vector<double>{-0.0, 0.5, 127.0});
+  check(std::vector<double>{1.0, 0.1, std::numeric_limits<double>::denorm_min()});
+  check(std::vector<double>{std::numeric_limits<double>::max(),
+                            std::numeric_limits<double>::quiet_NaN()});
+  check(std::vector<double>(2048, -1.25));
 }
 
 TEST(FlexBuffersWriter, BinaryBlobRoundTrip) {

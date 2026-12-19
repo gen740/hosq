@@ -210,6 +210,38 @@ TEST(ReaderNumberView, JsonFloat64UsesOneNumberGrammar) {
   json_binary64_literals<R>();
 }
 
+TEST(ReaderNumberView, TypedObjectNumbersMatchTokensAcrossLookaheadBoundary) {
+  struct Row {
+    Field<"ok", t::Bool> ok;
+    Field<"id", t::Int64> id;
+    Field<"x", t::Float64> x;
+  };
+
+  auto check = [](std::string input) -> void {
+    SCOPED_TRACE(input);
+    Row expected, actual;
+    const auto a = hosq::detail::parse_value<hosq::test::JsonTokens>(expected, input);
+    const auto b = hosq::detail::parse_value<R>(actual, input);
+    ASSERT_EQ(a.code, b.code);
+    EXPECT_EQ(a.offset, b.offset);
+    if (a.is_ok()) {
+      EXPECT_EQ(*actual.ok, *expected.ok);
+      EXPECT_EQ(*actual.id, *expected.id);
+      same_number(*actual.x, *expected.x);
+    }
+  };
+  for (int n : {0, 1, 2, 8, 16, 17, 18, 19, 20, 21, 32}) {
+    const auto tail = std::string(n, ' ') + "}";
+    for (auto x : {"-0", "0.00012345", "1234567.12345678", "1234567.123456789", "1e-20", "01", "1.",
+                   "1e+", "0.3x"}) {
+      check(std::string(R"({"ok":false,"id":-1,"x":)") + x + tail);
+    }
+    for (auto id : {"0", "-1", "-9223372036854775808", "9223372036854775808", "-01", "42x"}) {
+      check(std::string(R"({"ok":true, "x":-0.0,"id":)") + id + tail);
+    }
+  }
+}
+
 #if defined(FE_DOWNWARD) && defined(FE_UPWARD) && defined(FE_TOWARDZERO)
 TEST(ReaderNumberView, ShortDecimalUsesBackendRoundingInTypedFields) {
   struct Row {

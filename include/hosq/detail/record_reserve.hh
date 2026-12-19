@@ -31,6 +31,7 @@ inline auto record_batch_room(const std::string& output, std::size_t target_byte
     -> std::size_t {
   const auto spare = output.capacity() - output.size();
   const auto remaining = output.max_size() - output.size();
+  if (spare >= 1024) return spare;
   return std::min(std::max(spare, target_bytes), remaining);
 }
 
@@ -95,12 +96,30 @@ struct RecordReserveHint {
 template <bool Binary = false, class Row>
 [[gnu::noinline]] void reserve_record_hint(std::string& output, std::span<const Row> rows,
                                            std::size_t separation) {
+  // Large prepared destinations already have a size estimate. Avoid a
+  // second sample when there is room for at least a short row per record.
+  const auto spare = output.capacity() - output.size();
+  if (spare >= 1024 && spare / 16 >= rows.size()) return;
   RecordReserveHint<Binary> hint;
-  for (const auto& row : rows) {
+  // Sample adjacent rows in different parts of a large batch. A single
+  // stride can systematically miss periodic changes in record size.
+  constexpr std::size_t window = 16;
+  constexpr std::size_t windows = 4;
+  constexpr auto samples = window * windows;
+  const auto base = hint.bytes;
+  const auto count = std::min(rows.size(), samples);
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto index = rows.size() <= samples
+                           ? i
+                           : ((rows.size() - window) / (windows - 1)) * (i / window) + i % window;
     if (!hint.add(8) ||
         !std::apply([&](const auto&... f) -> auto { return (hint.field(f, separation) && ...); },
-                    ::hosq::detail::as_tuple(row)))
+                    ::hosq::detail::as_tuple(rows[index])))
       return;
+  }
+  if (rows.size() > samples) {
+    const auto average = (hint.bytes - base + samples - 1) / samples;
+    if (!hint.add(rows.size() - samples, average)) return;
   }
   if (hint.bytes <= output.capacity() - output.size() ||
       hint.bytes > output.max_size() - output.size())

@@ -130,6 +130,65 @@ TEST(TomlSemantic, InlineBasicStringFlushAndFallbackKeepCallerState) {
   EXPECT_EQ(out, "prior:a\"b" + std::string(512, 'x') + "A");
 }
 
+TEST(TomlSemantic, DirectDomMatchesIndexedContainersAndDiagnostics) {
+  using Reader = toml::Reader<>;
+  for (const std::string_view input : {
+           "a = [ {}, [], # α\r\n { x = [true, false,] }, ]\r\nb = 1 # end",
+           R"(n = [-9223372036854775808, +9223372036854775807, 184467440737095516160.0, +1e-2])",
+           R"(n = [18446744073709551616e-18, -0.125, 1.25E+2, +0.0])",
+           "n = 18446744073709551616",
+           "n = -9223372036854775809",
+           "n = [1., 2]",
+           "n = 1.e2",
+           "n = 1.25e+",
+           "n = 1.25x",
+           R"("a" = { name = "line\nbreak", values = [1, 2] })",
+           "a = [{x=1}]\n[b]\nx = 'indexed'\n",
+           R"(a = { "key\n" = 1, "key\u000A" = 2 })",
+           R"(a = "first\nvalue"
+b = "bad\q")",
+           R"(a = ["hello\tworld", "a\\b", "\u0022"])",
+           "a = \"valid\\tfirst\"\nb = \"invalid\xff\"\n",
+           "a = \"valid\\tfirst\"\nb = [1 2]\n",
+           R"(a = { x = 1, "\u0078" = 2 })",
+           "a = [1, 2, # comment\r]",
+           "a = { x = 1, }",
+           "a = true\rb = 2",
+           "a = [1e+, 2]",
+       }) {
+    SCOPED_TRACE(input);
+    Document<> direct;
+    direct.assign(input);
+    const auto actual = parse<Reader>(direct);
+    Elem<decode::dom | store::assign, encode::dom> indexed;
+    const auto expected = hosq::detail::decode_into<Reader>(indexed, input);
+    ASSERT_EQ(actual.code, expected.code);
+    EXPECT_EQ(actual.offset, expected.offset);
+    EXPECT_EQ(actual.detail, expected.detail);
+    EXPECT_EQ(actual.path, expected.path);
+    if (!actual) EXPECT_EQ(direct.view(), indexed.value().view());
+  }
+}
+
+TEST(TomlSemantic, IndexedDomResumesAtTheNextSibling) {
+  struct Record {
+    Entry<Key<"payload">, Elem<scan::object | decode::dom | store::once, encode::dom>> payload;
+    Entry<Key<"rows">, Elem<scan::array | decode::dom | store::once, encode::dom>> rows;
+    Field<"tail", types::Int64> tail;
+  };
+
+  constexpr std::string_view input =
+      "payload = { name = 'first', children = [{id=1}, {id=2}] }\n"
+      "rows = [ {}, {id = 3}, [] ]\n"
+      "tail = 4\n";
+  Record record;
+  ASSERT_FALSE(hosq::detail::decode_into<toml::Reader<>>(record, input));
+  EXPECT_EQ(record.payload->view()["children"][1]["id"], 2);
+  ASSERT_EQ(record.rows->size(), 3U);
+  EXPECT_EQ(record.rows->view()[1]["id"], 3);
+  EXPECT_EQ(*record.tail, 4);
+}
+
 TEST(TomlSemantic, FourNativeDateTimeCategoriesRoundTrip) {
   expect_round_trip<types::LocalDate>("2000-02-29", "2000-02-29");
   expect_round_trip<types::LocalTime>("07:32:00.123456789", "07:32:00.123456789");
@@ -429,6 +488,29 @@ TEST(TomlSemantic, FlatTableArrayStreamsWithoutIndexedEvents) {
     EXPECT_EQ(*a.values, *b.values);
   }
   EXPECT_EQ(*(*fast.rows)[1].label, "a\tb");
+}
+
+TEST(TomlSemantic, FlatPreflightAcceptsOneGroupAndResetsKeysPerRow) {
+  FlatReader reader;
+  FlatReader::state_type state;
+  for (const std::string_view input : {
+           "id = 0\nrows = [{id=1}, {id=2},]\ntail = [3,4]",
+           "id = 0\n[[rows]]\nid = 1\n[[rows]]\nid = 2",
+       }) {
+    SCOPED_TRACE(input);
+    ASSERT_TRUE(reader.prepare_flat_document(state, input));
+    EXPECT_TRUE(state.events.empty());
+  }
+  for (const std::string_view input : {
+           "rows = [{id=1}]\n[[more]]\nid = 2",
+           "[[rows]]\nmore = [{id=1}]",
+           "rows = [{id=1}]\nmore = [{id=2}]",
+           "rows = []\n[[rows]]\nid = 1",
+           "rows = [{id=1, id=2}]",
+       }) {
+    SCOPED_TRACE(input);
+    EXPECT_FALSE(reader.prepare_flat_document(state, input));
+  }
 }
 
 TEST(TomlSemantic, FlatTableArrayFallsBackWithoutChangingErrorPrecedence) {
