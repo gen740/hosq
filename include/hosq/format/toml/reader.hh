@@ -3205,11 +3205,20 @@ struct Cursor {
   // The caller handles empty collections before reserving any storage.
   // Only arrays allow comments, line breaks and a trailing comma.
   HOSQ_ALWAYS_INLINE auto array_separator(bool& done) noexcept -> bool {
-    if (!skip_ws_and_comments()) return false;
-    const bool comma = consume(',');
-    if (comma && !skip_ws_and_comments()) return false;
+    // Most values end exactly at the separator. Only enter the trivia
+    // scanner when comments, line breaks or extra whitespace are possible.
+    if (p == end) return false;
+    if (*p != ',' && *p != ']' && !skip_ws_and_comments()) return false;
+    if (consume(']')) {
+      done = true;
+      return true;
+    }
+    if (!consume(',')) return false;
+    consume(' ');
+    if (p != end && (static_cast<unsigned char>(*p) <= ' ' || *p == '#') && !skip_ws_and_comments())
+      return false;
     done = consume(']');
-    return done || comma;
+    return true;
   }
 
   template <class Element>
@@ -3225,9 +3234,10 @@ struct Cursor {
   HOSQ_ALWAYS_INLINE auto parse_inline_entries(Entry entry) -> bool {
     for (;;) {
       if (!entry()) return false;
-      skip_hspace();
+      if (p != end && *p != ',' && *p != '}') skip_hspace();
       if (!consume(',')) return consume('}');
-      skip_hspace();
+      consume(' ');
+      if (p != end && (*p == ' ' || *p == '\t')) skip_hspace();
     }
   }
 };
@@ -3815,7 +3825,9 @@ struct DirectParser : Cursor<true> {
   template <class Elem, class Vec>
   auto parse_array(Vec& out, std::size_t depth,
                    std::span<const typename Vec::value_type>* view = nullptr) -> bool {
-    if (depth >= MaxDepth || !consume('[') || !skip_ws_and_comments()) return false;
+    if (depth >= MaxDepth || !consume('[')) return false;
+    if (p != end && (static_cast<unsigned char>(*p) <= ' ' || *p == '#') && !skip_ws_and_comments())
+      return false;
     if (consume(']')) {
       if (view) *view = {};
       return true;

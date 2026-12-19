@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
@@ -141,15 +143,19 @@ class BasicReader : public ReaderBase<BasicReader<Schema, Config>> {
 
   struct Arguments;
 
-  struct TreeNode {
-    bool is_object = false;
-    bool is_array = false;
+  // Repeated arguments are scalar leaves. They never need a child tree.
+  struct ScalarArg {
     std::size_t offset = 0;
     detail::ValueKind hint = detail::ValueKind::Auto;
-    // The tree lives only until emit_node copies the strings to the event pool.
     std::string_view scalar_text{};
+  };
+
+  struct TreeNode : ScalarArg {
+    bool is_object = false;
+    bool is_array = false;
+    bool emitted = false;
     std::vector<std::pair<std::string_view, TreeNode>> members{};
-    std::vector<TreeNode> items{};
+    std::vector<ScalarArg> items{};
 
     auto get_or_add_member(std::string_view key, std::size_t off) -> std::pair<TreeNode&, bool>;
   };
@@ -225,7 +231,7 @@ class BasicReader : public ReaderBase<BasicReader<Schema, Config>> {
 
   static auto looks_negative_number(std::string_view sv) noexcept -> bool;
 
-  static auto tokenize(std::string_view in, std::vector<ArgTok>& out, state_type& s) -> bool;
+  static auto tokenize(std::string_view in, std::pmr::vector<ArgTok>& out, state_type& s) -> bool;
 
   static auto assign_path(TreeNode& root, std::string_view key_path, std::string_view value,
                           std::size_t offset, detail::ValueKind kind, detail::ValueKind elem_kind,
@@ -235,9 +241,9 @@ class BasicReader : public ReaderBase<BasicReader<Schema, Config>> {
 
   static auto parse_number(std::string_view text) -> Scalar;
 
-  static void emit_scalar(const TreeNode& node, state_type& s);
+  static void emit_scalar(const ScalarArg& node, state_type& s);
 
-  static void emit_node(const TreeNode& node, state_type& s, std::size_t depth);
+  static void emit_node(TreeNode& node, state_type& s, std::size_t depth);
 };
 
 template <class Schema = void, auto Config = 64>
@@ -844,14 +850,29 @@ inline void BasicReader<Schema, Config>::reset(state_type& s, input_type in) con
         .code = ErrorCode::invalid_utf8, .offset = invalid, .detail = "invalid CLI UTF-8"};
     return;
   }
-  std::vector<ArgTok> args;
+  // Keep the common short command line on the stack. Token strings
+  // remain stable from the end of tokenization until event emission.
+  constexpr std::size_t local_args = 8;
+  alignas(ArgTok) std::array<std::byte, sizeof(ArgTok) * local_args> buffer{};
+  std::pmr::monotonic_buffer_resource scratch(buffer.data(), buffer.size());
+  std::pmr::vector<ArgTok> args(&scratch);
+  args.reserve(local_args);
   if (!tokenize(in, args, s)) return;
 
   Arguments parser{.remaining = args};
+  parser.root.members.reserve(std::min<std::size_t>(args.size(), 8));
   if (!parser.parse()) {
     s.failure = parser.failure;
     return;
   }
+  // Two boundary events, a key and value per member, and the end
+  // marker and scalar items of each top-level array. Dotted paths
+  // can still extend the event vector during recursive emission.
+  std::size_t count = 2 + 2 * parser.root.members.size();
+  for (const auto& member : parser.root.members)
+    if (member.second.is_array) count += 1 + member.second.items.size();
+  s.events.reserve(count);
+  s.pool.reserve(std::min<std::size_t>(in.size(), 256));
   emit_node(parser.root, s, 0);
 }
 
@@ -948,7 +969,7 @@ inline auto BasicReader<Schema, Config>::looks_negative_number(std::string_view 
 }
 
 template <class Schema, auto Config>
-inline auto BasicReader<Schema, Config>::tokenize(std::string_view in, std::vector<ArgTok>& out,
+inline auto BasicReader<Schema, Config>::tokenize(std::string_view in, std::pmr::vector<ArgTok>& out,
                                                   state_type& s) -> bool {
   auto space = [](char c) noexcept -> bool {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -1026,11 +1047,9 @@ inline auto BasicReader<Schema, Config>::assign_path(TreeNode& root, std::string
     return true;
   }
   // A repeated scalar promotes the original value to the first element.
-  if (!slot.is_array && kind != detail::ValueKind::Array)
-    slot.items.push_back(
-        TreeNode{.offset = slot.offset, .hint = slot.hint, .scalar_text = slot.scalar_text});
+  if (!slot.is_array && kind != detail::ValueKind::Array) slot.items.push_back(slot);
   slot.is_array = true;
-  slot.items.push_back(TreeNode{.offset = offset, .hint = elem_kind, .scalar_text = value});
+  slot.items.push_back(ScalarArg{.offset = offset, .hint = elem_kind, .scalar_text = value});
   return true;
 }
 
@@ -1070,7 +1089,7 @@ inline auto BasicReader<Schema, Config>::parse_number(std::string_view text) -> 
 }
 
 template <class Schema, auto Config>
-inline void BasicReader<Schema, Config>::emit_scalar(const TreeNode& node, state_type& s) {
+inline void BasicReader<Schema, Config>::emit_scalar(const ScalarArg& node, state_type& s) {
   const std::string_view text = node.scalar_text;
   if (node.hint == detail::ValueKind::String) {
     emit_pool_str(s, node.offset, text);
@@ -1110,35 +1129,27 @@ inline void BasicReader<Schema, Config>::emit_scalar(const TreeNode& node, state
 }
 
 template <class Schema, auto Config>
-inline void BasicReader<Schema, Config>::emit_node(const TreeNode& node, state_type& s,
+inline void BasicReader<Schema, Config>::emit_node(TreeNode& node, state_type& s,
                                                    std::size_t depth) {
   if (node.is_object) {
     s.events.push_back(Event{{node.offset, 0, TokenType::ObjectBegin, 0}, {}});
     if constexpr (!std::is_void_v<Schema>) {
       if (depth == 0) {
         // Emit known schema fields in declaration order first.
-        std::vector<bool> emitted(node.members.size(), false);
         for (std::size_t fi = 0; fi < Traits::count; ++fi) {
-          for (std::size_t mi = 0; mi < node.members.size(); ++mi) {
-            if (!emitted[mi] && node.members[mi].first == Traits::fields[fi].key) {
-              emitted[mi] = true;
-              emit_pool_str(s, node.members[mi].second.offset, node.members[mi].first);
-              emit_node(node.members[mi].second, s, depth + 1);
+          for (auto& [key, child] : node.members) {
+            if (!child.emitted && key == Traits::fields[fi].key) {
+              child.emitted = true;
+              emit_pool_str(s, child.offset, key);
+              emit_node(child, s, depth + 1);
               break;
             }
           }
         }
-        for (std::size_t mi = 0; mi < node.members.size(); ++mi) {
-          if (!emitted[mi]) {
-            emit_pool_str(s, node.members[mi].second.offset, node.members[mi].first);
-            emit_node(node.members[mi].second, s, depth + 1);
-          }
-        }
-        s.events.push_back(Event{{node.offset, 0, TokenType::ObjectEnd, 0}, {}});
-        return;
       }
     }
-    for (const auto& [k, v] : node.members) {
+    for (auto& [k, v] : node.members) {
+      if (v.emitted) continue;
       emit_pool_str(s, v.offset, k);
       emit_node(v, s, depth + 1);
     }
@@ -1147,7 +1158,7 @@ inline void BasicReader<Schema, Config>::emit_node(const TreeNode& node, state_t
   }
   if (node.is_array) {
     s.events.push_back(Event{{node.offset, 0, TokenType::ArrayBegin, 0}, {}});
-    for (const auto& item : node.items) emit_node(item, s, depth + 1);
+    for (const auto& item : node.items) emit_scalar(item, s);
     s.events.push_back(Event{{node.offset, 0, TokenType::ArrayEnd, 0}, {}});
     return;
   }

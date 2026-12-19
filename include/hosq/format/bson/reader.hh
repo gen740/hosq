@@ -242,6 +242,9 @@ struct EntryInput<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
     return bytes ? std::bit_ceil(std::min<std::size_t>(64, 1 + (bytes - 1) / 32)) : 0;
   }
 
+  template <class T>
+  static auto try_read_array(State& s, std::span<T> out) -> bool;
+
   static auto try_read_text_mapping(State& s,
                                     MappingValue<std::string_view, std::string_view>& entries)
       -> bool;
@@ -1363,6 +1366,49 @@ inline auto Reader<MaxDepth, Storage, CheckKeys, CheckUtf8>::value(state_type& s
 namespace hosq::ext {
 
 template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
+template <class T>
+auto EntryInput<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::try_read_array(
+    State& s, std::span<T> out) -> bool {
+  if (s.frames.empty()) return false;
+  const auto& frame = s.frames.back();
+  if (frame.end != TokenType::ArrayEnd || frame.index || s.pos >= frame.limit) return false;
+  const auto* p = s.input.data() + s.pos;
+  const auto* end = s.input.data() + frame.limit - 1;
+  if (*end != '\0') return false;
+  if constexpr (std::same_as<T, std::string_view>) {
+    if (!s.document_storage) return false;
+    const auto input = s.document_storage->input();
+    if (input.data() != s.input.data() || input.size() < s.input.size()) return false;
+  }
+  // A size hint can be approximate. Validate each decimal index and
+  // consume the terminator only after the complete payload matches.
+  unsigned marker = 0;
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    if (p == end) return false;
+    marker = static_cast<unsigned char>(*p++);
+    if (!bson::detail::match_array_index(p, end, i)) return false;
+    if constexpr (std::same_as<T, std::string_view>) {
+      if (marker != 0x02 || !bson::detail::read_string_span(p, end, out[i]) ||
+          (CheckUtf8 && !::hosq::detail::valid_binary_owned_utf8(out[i])))
+        return false;
+      if (out[i].empty()) out[i] = {};
+    } else if constexpr (std::same_as<T, double>) {
+      if (!bson::detail::read_double_local(marker, p, end, out[i])) return false;
+    } else if constexpr (std::integral<T>) {
+      if (!bson::detail::read_int_local(marker, p, end, out[i])) return false;
+    } else {
+      return false;
+    }
+  }
+  if (p != end) return false;
+  s.scalar_marker = static_cast<std::uint8_t>(marker);
+  s.pos = frame.limit;
+  s.frames.pop_back();
+  s.token = {s.pos - 1, 1, TokenType::ArrayEnd, 0};
+  return true;
+}
+
+template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
 auto EntryInput<bson::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
     try_read_text_mapping(State& s, MappingValue<std::string_view, std::string_view>& entries)
         -> bool {
@@ -1404,12 +1450,23 @@ struct DecodeArraySizeHint<bson::reader_impl::Reader<N, StorageMode, CheckKeys, 
       return 0;
     const auto* p = s.input.data() + s.pos;
     const auto* limit = s.input.data() + s.frames.back().limit - 1;
+    // A short double array has one marker, a digit, a NUL and eight
+    // payload bytes per item. The decoder still checks every header.
+    if constexpr (std::same_as<Element, double>) {
+      const auto bytes = static_cast<std::size_t>(limit - p);
+      if (bytes <= 110 && bytes % 11 == 0) return bytes / 11;
+    }
     std::size_t n = 0;
     while (p < limit) {
       const auto marker = static_cast<unsigned char>(*p++);
       if (!bson::detail::match_array_index(p, limit, n)) return 0;
       std::size_t len{};
-      if (marker == 3 || marker == 4) {
+      if (marker == 2) {
+        if (limit - p < 4) return 0;
+        len = bson::detail::load_le32(p);
+        if (!len || std::cmp_greater(len, limit - p - 4)) return 0;
+        len += 4;
+      } else if (marker == 3 || marker == 4) {
         if (limit - p < 5) return 0;
         len = bson::detail::load_le32(p);
         if (len < 5) return 0;

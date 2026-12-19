@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <memory_resource>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -351,6 +352,9 @@ struct EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>> {
   using Reader = yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>;
   using State = typename Reader::state_type;
 
+  template <class T>
+  static auto try_read_array(State& s, std::span<T> out) -> bool;
+
   static auto mapping_size_hint(const State& s) noexcept -> std::size_t {
     if (s.current >= s.events.size()) return 0;
     const auto end = s.events[s.current].link();
@@ -407,7 +411,7 @@ struct EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>> {
 
   static auto object_end(const State& s) noexcept -> std::size_t;
 
-  static void finish_object(State& s, std::size_t end);
+  static void finish_container(State& s, std::size_t end);
 };
 
 }  // namespace ext
@@ -609,6 +613,11 @@ struct Parser {
   state_type& s;
   std::string_view in;
   std::size_t pos = 0;
+
+  // A numeric line must look ahead for a folded continuation. A parent
+  // sequence or mapping may revisit that same line after a dedent.
+  std::size_t next_line = std::string_view::npos;
+  std::size_t next_content = 0;
 
   std::map<std::string_view, std::size_t> anchors{};
   // Keep definitions in source order so an implicit pair can relocate only
@@ -1632,6 +1641,10 @@ inline auto Parser<R, Direct>::consume_eol() noexcept -> bool {
 
 template <class R, bool Direct>
 inline auto Parser<R, Direct>::skip_trivia_and_indent() -> std::size_t {
+  if (pos == next_line) {
+    pos = next_content;
+    return next_content - next_line;
+  }
   while (true) {
     std::size_t indent = 0;
     while (pos < in.size() && in[pos] == ' ') {
@@ -2435,10 +2448,24 @@ inline auto Parser<R, Direct>::try_emit_line_number(std::size_t min_indent) -> b
     if (*next != '\n') return false;
     resume = next + 1;
     const char* look = resume;
+    if constexpr (std::endian::native == std::endian::little) {
+      while (end - look >= 8) {
+        std::uint64_t word{};
+        std::memcpy(&word, look, sizeof(word));
+        const auto different = word ^ 0x2020202020202020ULL;
+        if (different) {
+          look += std::countr_zero(different) / 8;
+          break;
+        }
+        look += 8;
+      }
+    }
     while (look != end && *look == ' ') ++look;
     if (look != end && (std::cmp_greater_equal(look - resume, min_indent) || *look == '\t' ||
                         *look == '\r' || *look == '\n' || *look == '#'))
       return false;
+    next_line = static_cast<std::size_t>(resume - data);
+    next_content = static_cast<std::size_t>(look - data);
   }
   ev.token.set({pos, static_cast<std::size_t>(next - first), TokenType::Scalar,
                 static_cast<std::uint8_t>(C::number)});
@@ -3136,6 +3163,11 @@ struct DecodeArraySizeHint<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>, E
       return 0;
     const auto end = s.events[s.current].link();
     if (end >= s.events.size() || end <= s.current) return 0;
+    // For a scalar span each child must occupy one event. The bulk reader
+    // checks the event kinds. An alias or tag still uses the token path.
+    if constexpr (std::is_arithmetic_v<Element> || std::same_as<Element, std::string_view>) {
+      if (end - s.current - 1 <= 256) return end - s.current - 1;
+    }
     std::size_t count = 0;
     for (auto i = s.current + 1; i < end; ++i) {
       const auto& event = s.events[i];
@@ -3325,6 +3357,37 @@ HOSQ_ALWAYS_INLINE auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, Check
 }
 
 template <std::size_t N, bool CheckKeys, bool CheckUtf8>
+template <class T>
+auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::try_read_array(State& s,
+                                                                                    std::span<T> out)
+    -> bool {
+  if (!s.document_storage || !s.aliases.empty() || s.current >= s.events.size() ||
+      s.cursor != s.current + 1)
+    return false;
+  const auto& open = s.events[s.current];
+  const auto end = open.link();
+  if (open.token.has_tag || open.token.is_alias || end >= s.events.size() || end < s.cursor ||
+      end - s.cursor != out.size())
+    return false;
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const auto& ev = s.events[s.cursor + i];
+    if constexpr (std::same_as<T, std::string_view>) {
+      if (!ev.token.direct_scalar(C::string)) return false;
+      out[i] = s.document_storage->save(event_string(s, s.cursor + i));
+    } else if constexpr (std::same_as<T, double>) {
+      // The element pipeline requires a floating-point scalar, even for
+      // an integer whose value could be represented exactly as a double.
+      if (!ev.token.direct_scalar(C::number) || !ev.template is_scalar<double>()) return false;
+      out[i] = ev.template scalar_as<double>();
+    } else if (!read_number<std::floating_point<T>>(ev, out[i])) {
+      return false;
+    }
+  }
+  finish_container(s, end);
+  return true;
+}
+
+template <std::size_t N, bool CheckKeys, bool CheckUtf8>
 template <class Value>
 HOSQ_ALWAYS_INLINE auto
 EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::decode_local_scalar(
@@ -3480,7 +3543,7 @@ inline auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::obje
 }
 
 template <std::size_t N, bool CheckKeys, bool CheckUtf8>
-inline void EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::finish_object(
+inline void EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::finish_container(
     State& s, std::size_t end) {
   s.current = end;
   s.cursor = end + 1;
@@ -3525,7 +3588,7 @@ auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::decode_proj
     s.cursor = cur;
     return false;
   }
-  finish_object(s, end);
+  finish_container(s, end);
   return true;
 }
 
@@ -3567,7 +3630,7 @@ auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::decode_orde
     s.cursor = cur;
     return false;
   }
-  finish_object(s, end);
+  finish_container(s, end);
   return true;
 }
 

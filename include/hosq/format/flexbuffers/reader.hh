@@ -803,9 +803,19 @@ inline auto all_float_tags(const unsigned char* types, std::size_t len) noexcept
     std::memcpy(&tags, types + i, sizeof(tags));
     if ((tags & 0xfcfcfcfcfcfcfcfcULL) != 0x0c0c0c0c0c0c0c0cULL) return false;
   }
-  for (; i < len; ++i)
-    if ((types[i] >> 2) != 3) return false;
-  return true;
+  if (len - i >= 4) {
+    std::uint32_t tags{};
+    std::memcpy(&tags, types + i, sizeof(tags));
+    if ((tags & 0xfcfcfcfcU) != 0x0c0c0c0cU) return false;
+    i += 4;
+  }
+  if (len - i >= 2) {
+    std::uint16_t tags{};
+    std::memcpy(&tags, types + i, sizeof(tags));
+    if ((tags & 0xfcfcU) != 0x0c0cU) return false;
+    i += 2;
+  }
+  return i == len || (types[i] >> 2) == 3;
 }
 
 template <bool Floating, class Frame, class T>
@@ -826,7 +836,13 @@ inline auto read_number_vector(const unsigned char* base, const Frame& frame, st
     if (width == 4) {
       for (std::size_t i = 0; i < len; ++i) out[i] = load_le_f(payload + 4 * i, 4);
     } else if constexpr (std::endian::native == std::endian::little) {
-      if (len) std::memcpy(out.data(), payload, len * sizeof(double));
+      // Short coordinate vectors fit in one or two register pairs.
+      if (len >= 2 && len <= 4) {
+        std::memcpy(out.data(), payload, 2 * sizeof(double));
+        std::memcpy(out.data() + len - 2, payload + (len - 2) * sizeof(double), 2 * sizeof(double));
+      } else if (len) {
+        std::memcpy(out.data(), payload, len * sizeof(double));
+      }
     } else {
       for (std::size_t i = 0; i < len; ++i) out[i] = load_le_f(payload + 8 * i, 8);
     }

@@ -3528,38 +3528,29 @@ inline auto inspect_escape(const char* p, const char* end, std::size_t& saved) n
     char* {
   if (end - p < 2) return nullptr;
   const char* next = p + 2;
-  switch (p[1]) {
-    case '"':
-    case '/':
-    case '\\':
-    case 'b':
-    case 'f':
-    case 'n':
-    case 'r':
-    case 't':
-      ++saved;
-      return next;
-    case 'u': {
-#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
-      // ASCII escapes remove five bytes. Validate the final hex digit
-      // without constructing a code point or inspecting surrogate ranges.
-      if (end - next >= 4 && next[0] == '0' && next[1] == '0' &&
-          (static_cast<unsigned char>(next[2]) & 0xf8U) == '0') {
-        const auto last = static_cast<unsigned char>(next[3]);
-        if ((last < '0' || last > '9') && ((last | 32U) < 'a' || (last | 32U) > 'f')) return nullptr;
-        saved += 5;
-        return next + 4;
-      }
-#endif
-      std::uint32_t code{};
-      if (!::hosq::detail::string_codec::read_escaped_codepoint(next, end, code)) return nullptr;
-      const auto width = 1 + (code >= 0x80) + (code >= 0x800) + (code >= 0x10000);
-      saved += static_cast<std::size_t>(next - p - width);
-      return next;
-    }
-    default:
-      return nullptr;
+  const auto c = static_cast<unsigned char>(p[1]);
+  const auto& escapes = ::hosq::detail::string_codec::simple_escapes;
+  if (c < escapes.size() && escapes[c]) {
+    ++saved;
+    return next;
   }
+  if (c != 'u') return nullptr;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
+  // ASCII escapes remove five bytes. Validate the final hex digit
+  // without constructing a code point or inspecting surrogate ranges.
+  if (end - next >= 4 && next[0] == '0' && next[1] == '0' &&
+      (static_cast<unsigned char>(next[2]) & 0xf8U) == '0') {
+    const auto last = static_cast<unsigned char>(next[3]);
+    if ((last < '0' || last > '9') && ((last | 32U) < 'a' || (last | 32U) > 'f')) return nullptr;
+    saved += 5;
+    return next + 4;
+  }
+#endif
+  std::uint32_t code{};
+  if (!::hosq::detail::string_codec::read_escaped_codepoint(next, end, code)) return nullptr;
+  const auto width = 1 + (code >= 0x80) + (code >= 0x800) + (code >= 0x10000);
+  saved += static_cast<std::size_t>(next - p - width);
+  return next;
 }
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
@@ -3874,13 +3865,8 @@ inline auto inspect_string(const char* body, const char* p, const char* end, std
       continue;
     }
     if (*p != '\\') return nullptr;
-    if (end - p >= 2 && (p[1] == '"' || p[1] == '\\')) {
-      p += 2;
-      ++saved;
-    } else {
-      p = inspect_escape(p, end, saved);
-      if (!p) return nullptr;
-    }
+    p = inspect_escape(p, end, saved);
+    if (!p) return nullptr;
     hint = ::hosq::detail::kDomDeferredString;
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__AARCH64EL__)
     // Try once after three nearby one-byte reductions. Long plain runs
@@ -3959,26 +3945,8 @@ inline void restore_string(const char* src, const char* end, char* dst, std::siz
       src = cp.next;
       dst = cp.dst;
     } else {
-      switch (escaped) {
-        case 'b':
-          *dst++ = '\b';
-          break;
-        case 'f':
-          *dst++ = '\f';
-          break;
-        case 'n':
-          *dst++ = '\n';
-          break;
-        case 'r':
-          *dst++ = '\r';
-          break;
-        case 't':
-          *dst++ = '\t';
-          break;
-        default:
-          *dst++ = escaped;
-          break;
-      }
+      // The scanner already checked that this is a simple ASCII escape.
+      *dst++ = ::hosq::detail::string_codec::simple_escapes[static_cast<unsigned char>(escaped)];
     }
   }
 }
@@ -7568,7 +7536,9 @@ HOSQ_ALWAYS_INLINE auto read_document_string(std::string_view& out, const char*&
   if (!next) return false;
   if (hint == ::hosq::detail::kDomDeferredString) {
     if (pending) {
-      ::hosq::detail::direct_text::defer_text(*pending, *storage, body, length);
+      // The validated plain prefix is already in its final position.
+      const auto prefix = static_cast<std::size_t>(q - body);
+      ::hosq::detail::direct_text::defer_text(*pending, *storage, q, length - prefix);
     } else {
       // Checkpointed readers and user pipelines can still revisit the wire.
       auto* dst = storage->bytes(length);
@@ -9134,6 +9104,27 @@ struct alignas(2 * sizeof(const char*)) DirectJsonParser {
   HOSQ_ALWAYS_INLINE auto parse_span(std::span<const typename E::storage_type>& out,
                                      std::size_t depth) -> bool {
     if (!storage) return false;
+    // A compact pair can be published directly. Check both delimiters
+    // before touching the arena or creating a temporary vector.
+    if constexpr (std::same_as<typename E::storage_type, double> &&
+                  detail::TypedNumScalarPipeInfo<typename E::decoder_type, true>::value) {
+      if (depth > 1 && depth < MaxDepth && end - p >= 25 && *p == '[') {
+        const char* q = p + 1;
+        double x{}, y{};
+        std::uint32_t millionths{};
+        if (json::detail::short_decimal(q, x, millionths, ']') && *q == ',') {
+          ++q;
+          if (json::detail::short_decimal(q, y, millionths, ']') && *q == ']') {
+            auto* data = storage->slots<double>(2);
+            std::construct_at(data, x);
+            std::construct_at(data + 1, y);
+            out = {data, 2};
+            p = q + 1;
+            return true;
+          }
+        }
+      }
+    }
     return lists.parse(*storage, out, [&](auto& values) HOSQ_ALWAYS_INLINE_ATTR -> bool {
       return parse_array<E>(values, depth, &out);
     });
@@ -9236,28 +9227,6 @@ struct alignas(2 * sizeof(const char*)) DirectJsonParser {
         constexpr auto width = std::integral<Val> ? 2 : 6;
         out.reserve(depth == 1 ? std::clamp<std::size_t>(remaining / width, 8, 4096) : 8);
       };
-      if constexpr (std::same_as<Val, double>) {
-        // Decode short floating-point vectors before allocating. Longer
-        // arrays continue in the regular loop after this prefix.
-        // Nested pairs can share the DOM decimal decoder. Commit only
-        // after both delimiters match; other lengths use the loop below.
-        if (view && depth > 1 && end - p >= 24) {
-          const char* q = p;
-          double x{}, y{};
-          std::uint32_t millionths{};
-          if (json::detail::short_decimal(q, x, millionths, ']') && *q == ',') {
-            ++q;
-            if (json::detail::short_decimal(q, y, millionths, ']') && *q == ']') {
-              auto* data = storage->slots<double>(2);
-              std::construct_at(data, x);
-              std::construct_at(data + 1, y);
-              *view = {data, 2};
-              p = q + 1;
-              return true;
-            }
-          }
-        }
-      }
       if ((view && depth > 1) || std::same_as<Val, double>) {
         std::array<Val, 8> prefix{};
         for (std::size_t i = 0; i < prefix.size(); ++i) {

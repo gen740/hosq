@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -33,6 +34,7 @@
 #include "hosq/format/detail/dom_number_run.hh"
 #include "hosq/format/detail/option.hh"
 #include "hosq/frame_storage.hh"
+#include "hosq/mapping_value.hh"
 #include "hosq/meta_match.hh"
 #include "hosq/pipeline/decode.hh"
 #include "hosq/pipeline/detail/typed_pipeline_traits.hh"
@@ -301,6 +303,13 @@ struct EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckU
     const auto items = s.frames.back().remaining();
     return items <= s.input.size() - s.pos ? static_cast<std::size_t>(items / 2) : 0;
   }
+
+  template <class T>
+  static auto try_read_array(State& s, std::span<T> out) -> bool;
+
+  static auto try_read_text_mapping(State& s,
+                                    MappingValue<std::string_view, std::string_view>& entries)
+      -> bool;
 
   template <bool Once, class Slot>
   static HOSQ_ALWAYS_INLINE auto read_owned_string(Slot& slot, const unsigned char*& p,
@@ -826,6 +835,17 @@ HOSQ_ALWAYS_INLINE auto read_string_span(const unsigned char*& p, const unsigned
   return false;
 }
 
+template <bool CheckUtf8>
+inline auto read_document_string(const unsigned char*& p, const unsigned char* end,
+                                 std::string_view& text) -> bool {
+  if (!read_string_span(p, end, text)) return false;
+  if (text.empty()) {
+    text = {};  // DocumentStorage::save normalizes empty views.
+    return true;
+  }
+  return !CheckUtf8 || ::hosq::detail::valid_binary_owned_utf8(text);
+}
+
 // Ordered decoding compares a short key and its canonical header in one
 // operation. A different encoding can still match in the unordered decoder.
 template <StringLiteral Key>
@@ -1308,6 +1328,63 @@ inline auto Reader<MaxDepth, Storage, CheckKeys, CheckUtf8>::extension_token(
 }  // namespace hosq::msgpack::reader_impl
 
 namespace hosq::ext {
+
+template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
+auto EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::
+    try_read_text_mapping(State& s, MappingValue<std::string_view, std::string_view>& entries)
+        -> bool {
+  if (!s.document_storage || s.frames.empty() || s.pos > s.input.size()) return false;
+  const auto input = s.document_storage->input();
+  if (input.data() != s.input.data() || input.size() < s.input.size()) return false;
+  const auto& frame = s.frames.back();
+  const auto slots = frame.remaining();
+  if (frame.end() != TokenType::ObjectEnd || slots % 2 || slots > s.input.size() - s.pos)
+    return false;
+  const auto* base = ::hosq::detail::byte_data(s.input.data());
+  const auto* p = base + s.pos;
+  const auto* end = base + s.input.size();
+  // Keep the cursor at ObjectBegin. The pipeline discards tentative pairs
+  // and replays the scalar decoders if either string fails validation.
+  for (std::size_t i = 0; i < slots; i += 2) {
+    std::string_view key, text;
+    if (!msgpack::detail::read_document_string<CheckUtf8>(p, end, key) ||
+        !msgpack::detail::read_document_string<CheckUtf8>(p, end, text))
+      return false;
+    entries.emplace_back(key, text);
+  }
+  return msgpack::detail::finish_map(s, static_cast<std::size_t>(p - base), 0);
+}
+
+template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8>
+template <class T>
+auto EntryInput<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8>>::try_read_array(
+    State& s, std::span<T> out) -> bool {
+  if (s.frames.empty() || s.pos > s.input.size()) return false;
+  const auto& frame = s.frames.back();
+  if (frame.end() != TokenType::ArrayEnd || frame.remaining() != out.size()) return false;
+  const auto* base = ::hosq::detail::byte_data(s.input.data());
+  const auto* p = base + s.pos;
+  const auto* end = base + s.input.size();
+  if constexpr (std::same_as<T, std::string_view>) {
+    if (!s.document_storage) return false;
+    const auto input = s.document_storage->input();
+    if (input.data() != s.input.data() || input.size() < s.input.size()) return false;
+    for (auto& text : out)
+      if (!msgpack::detail::read_document_string<CheckUtf8>(p, end, text)) return false;
+  } else {
+    constexpr bool floating = std::floating_point<T>;
+    auto* last = out.data() + out.size();
+    if (out.size() <= static_cast<std::size_t>(end - p) / msgpack::detail::kMaxNumberWireSize)
+      p = msgpack::detail::read_fixed_array_items<floating, false>(p, end, out.data(), last);
+    else
+      p = msgpack::detail::read_fixed_array_items<floating, true>(p, end, out.data(), last);
+    if (!p) return false;
+  }
+  s.pos = static_cast<std::size_t>(p - base);
+  s.frames.pop_back();
+  s.token = {s.pos, 0, TokenType::ArrayEnd, 0};
+  return true;
+}
 
 template <std::size_t N, FrameStorage StorageMode, bool CheckKeys, bool CheckUtf8, class Element>
 inline auto DecodeArraySizeHint<
