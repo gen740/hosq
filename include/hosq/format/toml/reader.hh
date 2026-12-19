@@ -493,8 +493,6 @@ class Reader : public ReaderBase<Reader<Config>> {
 
   static auto key_path(state_type& s, KeyPath& parts) -> bool;
 
-  static auto number_form(std::string_view text) -> int;
-
   static auto datetime(std::string_view text) -> bool;
 
   // Plain decimal integers can use the conversion as their digit check.
@@ -2368,8 +2366,9 @@ inline auto Reader<Config>::key_path(state_type& s, KeyPath& parts) -> bool {
   }
 }
 
-template <auto Config>
-inline auto Reader<Config>::number_form(std::string_view text) -> int {
+namespace reader_impl {
+
+inline auto number_form(std::string_view text) -> int {
   std::size_t pos = 0;
   auto digit = [](char c, int base) -> auto {
     int value = -1;
@@ -2424,6 +2423,71 @@ inline auto Reader<Config>::number_form(std::string_view text) -> int {
   }
   return floating && pos == text.size() ? -10 : 0;
 }
+
+// Share the full lexical rules for grouped digits, non-decimal integers
+// and special values between the indexed reader and direct DOM capture.
+template <class Scalar, class Fail>
+inline auto parse_number_literal(std::string_view raw, Scalar& out, Fail fail) -> bool {
+  const int form = number_form(raw);
+  // Even a 63-bit binary integer with separators fits in this buffer.
+  std::array<char, 128> digits_buf{};
+  std::string clean_buf;
+  std::string_view clean = raw;
+  if (raw.find('_') != std::string_view::npos) {
+    auto* dst = digits_buf.data();
+    if (raw.size() > digits_buf.size()) {
+      clean_buf.resize(raw.size());
+      dst = clean_buf.data();
+    }
+    std::size_t n = 0;
+    for (char c : raw)
+      if (c != '_') dst[n++] = c;
+    clean = {dst, n};
+  }
+  if (form > 0) {
+    std::string_view digits = clean;
+    if (form != 10)
+      digits.remove_prefix(2);
+    else if (!digits.empty() && digits[0] == '+')
+      digits.remove_prefix(1);
+    std::int64_t number = 0;
+    const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), number, form);
+    if (result.ec == std::errc::result_out_of_range) {
+      fail(ErrorCode::out_of_range, "TOML integer exceeds int64");
+      return false;
+    }
+    if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
+      fail(ErrorCode::invalid_number, "invalid TOML integer");
+      return false;
+    }
+    out = number;
+  } else if (raw == "inf" || raw == "+inf" || raw == "-inf" || raw == "nan" || raw == "+nan" ||
+             raw == "-nan") {
+    out = raw.ends_with("nan") ? std::numeric_limits<double>::quiet_NaN()
+                               : (raw.front() == '-' ? -std::numeric_limits<double>::infinity()
+                                                     : std::numeric_limits<double>::infinity());
+  } else if (form == -10) {
+    std::string_view digits = clean;
+    if (digits[0] == '+') digits.remove_prefix(1);
+    double number = 0;
+    const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+    if (result.ec == std::errc::result_out_of_range) {
+      fail(ErrorCode::out_of_range, "TOML float out of range");
+      return false;
+    }
+    if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
+      fail(ErrorCode::invalid_number, "invalid TOML float");
+      return false;
+    }
+    out = number;
+  } else {
+    fail(ErrorCode::invalid_number, "invalid TOML value");
+    return false;
+  }
+  return true;
+}
+
+}  // namespace reader_impl
 
 template <auto Config>
 inline auto Reader<Config>::datetime(std::string_view text) -> bool {
@@ -2513,57 +2577,10 @@ inline auto Reader<Config>::parse_leaf(state_type& s, std::size_t start, bool* v
       }
       scalar_token(s, start, C::datetime);
     } else {
-      const int form = number_form(raw);
-      std::string clean_buf;
-      std::string_view clean = raw;
-      if (raw.find('_') != std::string_view::npos) {
-        clean_buf.reserve(raw.size());
-        for (char c : raw)
-          if (c != '_') clean_buf += c;
-        clean = clean_buf;
-      }
-      if (form > 0) {
-        std::string_view digits = clean;
-        if (form != 10)
-          digits.remove_prefix(2);
-        else if (!digits.empty() && digits[0] == '+')
-          digits.remove_prefix(1);
-        std::int64_t number = 0;
-        const auto result =
-            std::from_chars(digits.data(), digits.data() + digits.size(), number, form);
-        if (result.ec == std::errc::result_out_of_range) {
-          fail(s, ErrorCode::out_of_range, "TOML integer exceeds int64");
-          return false;
-        }
-        if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
-          fail(s, ErrorCode::invalid_number, "invalid TOML integer");
-          return false;
-        }
-        s.scalar = number;
-      } else if (raw == "inf" || raw == "+inf" || raw == "-inf" || raw == "nan" || raw == "+nan" ||
-                 raw == "-nan") {
-        s.scalar = raw.ends_with("nan")
-                       ? std::numeric_limits<double>::quiet_NaN()
-                       : (raw.front() == '-' ? -std::numeric_limits<double>::infinity()
-                                             : std::numeric_limits<double>::infinity());
-      } else if (form == -10) {
-        std::string_view digits = clean;
-        if (digits[0] == '+') digits.remove_prefix(1);
-        double number = 0;
-        const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), number);
-        if (result.ec == std::errc::result_out_of_range) {
-          fail(s, ErrorCode::out_of_range, "TOML float out of range");
-          return false;
-        }
-        if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
-          fail(s, ErrorCode::invalid_number, "invalid TOML float");
-          return false;
-        }
-        s.scalar = number;
-      } else {
-        fail(s, ErrorCode::invalid_number, "invalid TOML value");
+      if (!reader_impl::parse_number_literal(
+              raw, s.scalar,
+              [&](ErrorCode code, std::string_view why) -> void { fail(s, code, why); }))
         return false;
-      }
       scalar_token(s, start, C::number);
     }
   }
@@ -3192,12 +3209,12 @@ struct Cursor {
     return false;
   }
 
-  template <class Entry>
+  template <bool StopAtTable = false, class Entry>
   HOSQ_ALWAYS_INLINE auto parse_root_entries(Entry entry) -> bool {
     for (;;) {
       if (!skip_ws_and_comments()) return false;
       if (p == end) return true;
-      if (*p == '[') return false;  // Table headers require the structural index.
+      if (*p == '[') return StopAtTable;
       if (!entry() || !skip_line_end()) return false;
     }
   }
@@ -3268,6 +3285,27 @@ struct DomContainer {
   }
 };
 
+inline auto append_datetime(DomData& data, std::string_view text) -> bool {
+  using namespace ::hosq::detail;
+  auto append = [&](DomKind kind, const auto& value) -> bool {
+    const auto off = data.append_bytes(&value, sizeof(value));
+    push_dom_leaf(data, kind, 0, sizeof(value), off);
+    return true;
+  };
+  if (text.size() >= 3 && text[2] == ':') {
+    LocalTimeValue time;
+    return parse_local_time(text, time) && append(DomKind::LocalTime, time);
+  }
+  if (text.size() == 10) {
+    LocalDateValue date;
+    return parse_local_date(text, date) && append(DomKind::LocalDate, date);
+  }
+  LocalDateTimeValue local;
+  if (parse_local_datetime(text, local)) return append(DomKind::LocalDateTime, local);
+  OffsetDateTimeValue offset;
+  return parse_offset_datetime(text, offset) && append(DomKind::OffsetDateTime, offset);
+}
+
 struct DomParser : Cursor<false> {
   std::string_view input;
   std::size_t max_depth;
@@ -3290,29 +3328,73 @@ struct DomParser : Cursor<false> {
 
   DomParser(std::string_view in, std::size_t depth) : Cursor(in), input(in), max_depth(depth) {}
 
-  auto parse_basic_string(bool key = false) -> bool {
-    if (!data.wire.external.empty()) {
+  // Normalized dates and decoded text share the byte arena. Move only
+  // live strings, leaving the original input intact for an indexed retry.
+  auto own_strings(const char* start) -> bool {
+    if (data.wire.external.empty()) return true;
+    data.arena.reserve(first_escape == std::string_view::npos ? static_cast<std::size_t>(end - start)
+                                                              : input.size());
+    for (auto& node : data.nodes) {
+      if (node.kind != DomKind::String) continue;
+      const auto offset = data.arena.size();
+      if (node.aux == ::hosq::detail::kDomDeferredString) {
+        toml::string_codec::Cursor cur{.input = input, .pos = node.offset() - 1};
+        if (!toml::string_codec::try_basic_string(cur, data.arena)) return false;
+        node.aux = 0;
+      } else {
+        data.arena.append(input.data() + node.offset(), node.count);
+      }
+      node.set_offset(offset);
+    }
+    first_escape = std::string_view::npos;
+    data.wire.external = {};
+    return true;
+  }
+
+  HOSQ_ALWAYS_INLINE auto parse_string(bool key = false) -> bool {
+    const auto* const start = p;
+    if (*p == '"' && !data.wire.external.empty()) {
       std::string_view text;
       bool escaped = false;
-      if (!scan_basic(text, key ? nullptr : storage, &escaped)) return false;
-      if (escaped) first_escape = std::min<std::size_t>(first_escape, data.nodes.size());
-      const auto off = ::hosq::detail::capture_slice(data, text.data(), text.size());
-      push_dom_leaf(data, DomKind::String, escaped ? ::hosq::detail::kDomDeferredString : 0,
-                    static_cast<std::uint32_t>(text.size()), off);
-      return true;
+      // A third quote after an empty span starts a multiline string.
+      if (scan_basic(text, key ? nullptr : storage, &escaped) &&
+          (!text.empty() || p == end || *p != '"')) {
+        if (escaped) first_escape = std::min<std::size_t>(first_escape, data.nodes.size());
+        const auto off = ::hosq::detail::capture_slice(data, text.data(), text.size());
+        push_dom_leaf(data, DomKind::String, escaped ? ::hosq::detail::kDomDeferredString : 0,
+                      static_cast<std::uint32_t>(text.size()), off);
+        return true;
+      }
     }
-    const auto start = data.arena.size();
-    toml::string_codec::Cursor cur{.input = input,
-                                   .pos = static_cast<std::size_t>(p - input.data())};
-    if (!toml::string_codec::try_basic_string(cur, &data.arena)) return false;
+    return parse_long_string(start, key);
+  }
+
+  [[gnu::noinline]] auto parse_long_string(const char* start, bool key) -> bool {
+    const auto pos = static_cast<std::size_t>(start - input.data());
+    toml::string_codec::Cursor cur{.input = input, .pos = pos};
+    if (!data.wire.external.empty()) {
+      if (!toml::string_codec::parse(cur, nullptr, key)) return false;
+      if (cur.verbatim) {
+        p = input.data() + cur.pos;
+        push_dom_leaf(data, DomKind::String, 0, static_cast<std::uint32_t>(cur.token.length),
+                      cur.token.offset);
+        return true;
+      }
+      if (!own_strings(start)) return false;
+      cur.pos = pos;
+    }
+    const auto offset = data.arena.size();
+    if (!toml::string_codec::try_basic_string(cur, data.arena) &&
+        !toml::string_codec::parse(cur, &data.arena, key))
+      return false;
     p = input.data() + cur.pos;
-    push_dom_leaf(data, DomKind::String, 0, static_cast<std::uint32_t>(data.arena.size() - start),
-                  start);
+    push_dom_leaf(data, DomKind::String, 0, static_cast<std::uint32_t>(data.arena.size() - offset),
+                  offset);
     return true;
   }
 
   auto parse_key() -> bool {
-    if (p < end && *p == '"') return parse_basic_string(true);
+    if (p < end && (*p == '"' || *p == '\'')) return parse_string(true);
     std::string_view key;
     if (!scan_bare_key(key)) return false;
     const auto off = ::hosq::detail::capture_slice(data, key.data(), key.size());
@@ -3349,7 +3431,7 @@ struct DomParser : Cursor<false> {
     return true;
   }
 
-  auto parse_number() -> bool {
+  HOSQ_ALWAYS_INLINE auto parse_number() -> bool {
     const char* const start = p;
     const bool neg = *p == '-';
     if (neg || *p == '+') ++p;
@@ -3376,15 +3458,46 @@ struct DomParser : Cursor<false> {
     return true;
   }
 
+  [[gnu::noinline]] auto parse_literal(const char* start) -> bool {
+    p = start;
+    while (p != end && !scalar_delimiter(*p)) ++p;
+    const bool date = p - start == 10 && start[4] == '-' && start[7] == '-';
+    if (date && end - p >= 9 && p[0] == ' ' && p[3] == ':') {
+      ++p;
+      while (p != end && !scalar_delimiter(*p)) ++p;
+    }
+    const std::string_view text(start, static_cast<std::size_t>(p - start));
+    if ((text.size() >= 10 && text[4] == '-' && text[7] == '-') ||
+        (text.size() >= 3 && text[2] == ':'))
+      return own_strings(start) && append_datetime(data, text);
+    std::variant<std::int64_t, double> number;
+    if (!toml::reader_impl::parse_number_literal(text, number,
+                                                 [](ErrorCode, std::string_view) -> void {}))
+      return false;
+    if (const auto* i = std::get_if<std::int64_t>(&number))
+      push_dom_leaf(data, DomKind::Int64, 0, 0, std::bit_cast<std::uint64_t>(*i));
+    else
+      push_dom_leaf(data, DomKind::Double, 0, 0,
+                    std::bit_cast<std::uint64_t>(std::get<double>(number)));
+    return true;
+  }
+
   auto parse_array(std::size_t depth) -> bool {
     ++p;
     DomContainer array(data, DomKind::Array);
     if (!skip_ws_and_comments()) return false;
+    bool done = consume(']');
+    // A string prefix needs no numeric or container dispatch. The shared
+    // separator handles comments, trailing commas and the first mixed item.
+    while (!done && p != end && *p == '"') {
+      array.begin_value(data);
+      if (!parse_string() || !array_separator(done)) return false;
+    }
     auto element = [&]() -> bool {
       array.begin_value(data);
       return parse_value(depth + 1);
     };
-    if (!consume(']') && !parse_array_elements(element)) return false;
+    if (!done && !parse_array_elements(element)) return false;
     array.finish(data);
     return true;
   }
@@ -3441,7 +3554,7 @@ struct DomParser : Cursor<false> {
     return distinct;
   }
 
-  auto parse_table(std::size_t depth) -> bool {
+  auto parse_table(std::size_t depth, bool section = false) -> bool {
     DomContainer table(data, DomKind::Object);
     std::uint64_t seen = 0;
     auto entry = [&]() -> bool {
@@ -3451,8 +3564,43 @@ struct DomParser : Cursor<false> {
       table.begin_value(data);
       return parse_value(depth + 1);
     };
-    if (depth == 0) {
-      if (!parse_root_entries(entry)) return false;
+    if (depth == 0 || section) {
+      if (!parse_root_entries<true>(entry)) return false;
+      // Simple sections are already in preorder. Dotted paths and reopened
+      // tables still need the structural index to resolve their parent.
+      while (!section && p != end) {
+        if (max_depth <= 1 || !consume('[')) return false;
+        const bool array = consume('[');
+        skip_hspace();
+        const auto key = static_cast<std::uint32_t>(data.nodes.size());
+        if (!parse_key()) return false;
+        skip_hspace();
+        if (!consume(']') || (array && !consume(']')) || !skip_line_end()) return false;
+        if (table.count < small_table && !insert_small_key(seen, table.index + 1, key)) return false;
+        table.begin_value(data);
+        if (!array) {
+          if (!parse_table(1, true)) return false;
+          continue;
+        }
+        if (max_depth <= 2) return false;
+        DomContainer rows(data, DomKind::Array);
+        for (;;) {
+          rows.begin_value(data);
+          if (!parse_table(2, true)) return false;
+          const auto* header = p;
+          if (end - p < 2 || p[0] != '[' || p[1] != '[') break;
+          p += 2;
+          skip_hspace();
+          std::string_view name;
+          if (!scan_bare_key(name) || name != data.string_at(data.nodes[key])) {
+            p = header;
+            break;
+          }
+          skip_hspace();
+          if (!consume(']') || !consume(']') || !skip_line_end()) return false;
+        }
+        rows.finish(data);
+      }
     } else {
       ++p;
       skip_hspace();
@@ -3462,11 +3610,12 @@ struct DomParser : Cursor<false> {
     return table.count <= small_table || distinct_wide_keys(table);
   }
 
-  auto parse_value(std::size_t depth) -> bool {
+  HOSQ_ALWAYS_INLINE auto parse_value(std::size_t depth) -> bool {
     if (p == end) return false;
+    if (*p == '"') return parse_string();
     switch (*p) {
-      case '"':
-        return parse_basic_string();
+      case '\'':
+        return parse_string();
       case '[':
         return depth < max_depth && parse_array(depth);
       case '{':
@@ -3478,8 +3627,10 @@ struct DomParser : Cursor<false> {
         push_dom_leaf(data, DomKind::Bool, static_cast<std::uint8_t>(value), 0, 0);
         return true;
       }
-      default:
-        return parse_number();
+      default: {
+        const auto* start = p;
+        return parse_number() || parse_literal(start);
+      }
     }
   }
 };
@@ -3516,6 +3667,7 @@ auto try_direct_dom(const typename Reader::state_type& s, std::size_t max_depth)
     // Let the indexed reader reuse the unpublished slab on a syntax miss.
     if (direct && parser.storage->destination()) {
       data.nodes.clear();
+      data.arena.clear();
       auto& previous = ::hosq::detail::DomInternalAccess::storage(*parser.storage->destination());
       previous.take_nodes(data);
       previous.arena.swap(data.arena);
@@ -3561,6 +3713,9 @@ struct DecodeDom<toml::Reader<N>>::IndexedDom {
           return true;
         }
         return false;
+      case C::datetime:
+        return toml_direct_detail::append_datetime(
+            data, s.input.substr(node.token.offset, node.token.length));
       case C::string: {
         if (node.verbatim_string) {
           append_string(s.input.substr(node.token.offset, node.token.length));

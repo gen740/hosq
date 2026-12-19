@@ -7056,6 +7056,54 @@ using DirectJsonDomParser =
     DirectJsonDomParserImpl<use_dom_jit<Reader>, ::hosq::detail::checks_utf8<Reader>, Bounded,
                             CheckDuplication, Fixed>;
 
+// A scalar root needs exactly one slot, even for a multi-megabyte
+// string. Inspect the bounded body once and defer unescaping as usual.
+template <bool CheckUtf8>
+inline auto read_scalar_root(::hosq::detail::DomData& data, std::span<char> root) -> bool {
+  using namespace ::hosq::detail;
+  std::string_view text(root.data(), root.size());
+  while (!text.empty() &&
+         (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n'))
+    text.remove_suffix(1);
+  if (text.empty()) return false;
+  if (text.front() == '"') {
+    const auto* const body = text.data() + 1;
+    const auto* const end = text.data() + text.size();
+    std::uint32_t length{};
+    std::uint8_t hint{};
+    if (inspect_string<CheckUtf8>(body, body, end, length, hint) != end) return false;
+    data.wire.external = root;
+    push_dom_leaf(data, DomKind::String, hint, length, 1);
+  } else if (text == "true" || text == "false") {
+    push_dom_leaf(data, DomKind::Bool, static_cast<std::uint8_t>(text.front() == 't'), 0, 0);
+  } else if (text == "null") {
+    push_dom_leaf(data, DomKind::Null, 0, 0, 0);
+  } else if (text.find_first_of(".eE") != std::string_view::npos) {
+    double value{};
+    const auto* first = text.data();
+    const auto* end = first + text.size();
+    const auto result = hosq::json::detail::binary64_prefix(first, end, value);
+    if (result.ec != std::errc{} || result.ptr != end) return false;
+    push_dom_leaf(data, DomKind::Double, 0, 0, std::bit_cast<std::uint64_t>(value));
+  } else {
+    // Preserve the signed/unsigned boundary. The token path handles larger
+    // integer magnitudes and produces the original diagnostic on failure.
+    const bool neg = text.front() == '-';
+    if (neg) text.remove_prefix(1);
+    if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
+    std::uint64_t magnitude{};
+    const auto* first = text.data();
+    const auto* end = first + text.size();
+    const auto result = std::from_chars(first, end, magnitude);
+    constexpr auto sign = std::uint64_t{1} << 63;
+    if (result.ec != std::errc{} || result.ptr != end || (neg && magnitude > sign)) return false;
+    push_dom_leaf(data, !neg && magnitude >= sign ? DomKind::Uint64 : DomKind::Int64, 0, 0,
+                  neg ? 0 - magnitude : magnitude);
+  }
+  data.nodes[0].next_sibling = kDomNullIdx;
+  return true;
+}
+
 }  // namespace json_dom_detail
 
 template <std::size_t MaxDepth, hosq::json::InputPadding Padding, hosq::json::WhitespaceMode Mode,
@@ -7083,24 +7131,6 @@ auto DecodeDom<hosq::json::FastReader<MaxDepth, Padding, Mode, StorageMode, Jit,
                CheckDuplication>::borrow_into(::hosq::detail::DomData& data, std::span<char> input)
     -> bool {
   if (input.empty()) return false;
-  if (!data.nodes.capacity()) {
-    // Long strings can dominate the wire size. Sample four KiB per quarter
-    // before reserving a large slab. Commas inside strings only bias the
-    // estimate upward. The node buffer still grows for denser regions.
-    bool sparse = false;
-    if (input.size() >= std::size_t{1024} * 1024) {
-      std::size_t commas = 0;
-      for (std::size_t i = 0; i < 4 && commas < 128; ++i) {
-        auto sample = input.subspan(i * (input.size() / 4), 4096);
-        commas += static_cast<std::size_t>(std::count(sample.begin(), sample.end(), ','));
-      }
-      sparse = commas < 128;
-    }
-    const auto slots =
-        sparse ? input.size() / 64 + 16
-               : ::hosq::detail::direct_text::node_capacity<':'>({input.data(), input.size()});
-    data.nodes.reserve(slots);
-  }
   if (borrow_direct<Prepared, false>(data, input)) return true;
   BoundedReader reader;
   typename BoundedReader::state_type state{};
@@ -7123,6 +7153,28 @@ auto DecodeDom<hosq::json::FastReader<MaxDepth, Padding, Mode, StorageMode, Jit,
     while (!root.empty() && (root.front() == ' ' || root.front() == '\t' || root.front() == '\r' ||
                              root.front() == '\n'))
       root = root.subspan(1);
+    if (!root.empty() && root.front() != '{' && root.front() != '[')
+      return json_dom_detail::read_scalar_root<CheckUtf8>(data, root);
+    if constexpr (!Fixed) {
+      if (!data.nodes.capacity()) {
+        // Long strings can dominate the wire size. Sample four KiB per quarter
+        // before reserving a large slab. Commas inside strings only bias the
+        // estimate upward. The node buffer still grows for denser regions.
+        bool sparse = false;
+        if (input.size() >= std::size_t{1024} * 1024) {
+          std::size_t commas = 0;
+          for (std::size_t i = 0; i < 4 && commas < 128; ++i) {
+            auto sample = input.subspan(i * (input.size() / 4), 4096);
+            commas += static_cast<std::size_t>(std::count(sample.begin(), sample.end(), ','));
+          }
+          sparse = commas < 128;
+        }
+        const auto slots =
+            sparse ? input.size() / 64 + 16
+                   : ::hosq::detail::direct_text::node_capacity<':'>({input.data(), input.size()});
+        data.nodes.reserve(slots);
+      }
+    }
     if (!root.empty() && (root.front() == '{' || root.front() == '[')) {
       data.wire.external = root.subspan(1);
       auto wire = data.wire.external;

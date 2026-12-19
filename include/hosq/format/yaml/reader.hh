@@ -633,6 +633,12 @@ struct Parser {
   std::uint32_t parent = ::hosq::detail::kDomNullIdx;
   bool declined = false;
   bool has_escapes = false;
+  std::string_view pending_tag{};
+  std::string_view last_anchor{};
+  std::size_t anchor_index = std::string_view::npos;
+
+  void emit_tagged(Event ev);
+  auto copy_alias(std::string_view name) -> bool;
 
   auto require_tape() -> bool {
     declined = true;
@@ -767,10 +773,13 @@ struct Parser {
   HOSQ_ALWAYS_INLINE void emit(const Event& e) {
     if (output.size() == 256 && output.capacity() == 256) [[unlikely]]
       output.reserve(estimated_capacity());
-    if constexpr (Direct)
+    if constexpr (Direct) {
+      if (!pending_tag.empty()) [[unlikely]]
+        return emit_tagged(e);
       emit_node(e);
-    else
+    } else {
       output.push_back(e);
+    }
   }
 
   void emit_typed_plain(std::size_t offset, std::string_view text);
@@ -1390,7 +1399,18 @@ inline auto Parser<R, Direct>::bindings() const -> Bindings {
 
 template <class R, bool Direct>
 inline auto Parser<R, Direct>::parse_property(Bindings first) -> bool {
-  if constexpr (Direct) return require_tape();
+  if constexpr (Direct) {
+    if (peek() == '&') return parse_reference();
+    if (!pending_tag.empty() || !s.tag_handles.empty()) return require_tape();
+    const auto end = property_end(pos);
+    const auto tag = in.substr(pos, end - pos);
+    if (tag != "!" && tag != "!!str" && tag != "!!int" && tag != "!!float" && tag != "!!bool" &&
+        tag != "!!null" && tag != "!!seq" && tag != "!!map")
+      return require_tape();
+    pending_tag = tag;
+    pos = end;
+    return true;
+  }
   const auto index = s.events.size();
   const auto start = pos;
   if (peek() == '&') {
@@ -1515,9 +1535,78 @@ inline void Parser<R, Direct>::resolve_tags() {
   }
 }
 
+// Core tags without handle expansion can be resolved as the node arrives.
+// A miss leaves the input intact for the event reader's diagnostics.
+template <class R, bool Direct>
+inline void Parser<R, Direct>::emit_tagged(Event ev) {
+  const auto tag = std::exchange(pending_tag, {});
+  auto& t = ev.token;
+  if (t.type != TokenType::Scalar) {
+    if (tag != "!" && tag != (t.type == TokenType::ArrayBegin ? "!!seq" : "!!map")) declined = true;
+  } else if (tag == "!!str" || tag == "!") {
+    t.context = static_cast<std::uint8_t>(C::string);
+  } else {
+    if (t.from_pool) {
+      // The event reader retains separately decoded and resolved values.
+      declined = true;
+    } else {
+      const auto kind = resolve_scalar(ev, in.substr(t.offset, t.length), tag == "!!float");
+      const bool real = ev.template is_scalar<double>();
+      if (!((tag == "!!bool" && kind == C::boolean) || (tag == "!!null" && kind == C::null) ||
+            (tag == "!!int" && kind == C::number && !real) || (tag == "!!float" && real)))
+        declined = true;
+      t.context = static_cast<std::uint8_t>(kind);
+    }
+  }
+  emit_node(ev);
+}
+
+// Reuse the most recent complete scalar or flat collection. Complex
+// references use the event reader's cycle detection and expansion stack.
+template <class R, bool Direct>
+inline auto Parser<R, Direct>::copy_alias(std::string_view name) -> bool {
+  using namespace ::hosq::detail;
+  if (name != last_anchor || anchor_index >= output.size() || !pending_tag.empty())
+    return require_tape();
+  const auto scalar = [](const DomNode& n) -> bool {
+    return !n.is_container() && (n.kind != DomKind::String || n.aux == 0);
+  };
+  auto node = output[anchor_index];
+  const auto index = static_cast<std::uint32_t>(output.size());
+  if (scalar(node)) {
+    node.next_sibling = index + 1;
+    output.push_back(node);
+  } else {
+    if (!node.is_container()) return require_tape();
+    std::size_t depth = 0;
+    for (auto i = parent; i != kDomNullIdx; i = output[i].next_sibling) {
+      if (i == anchor_index || ++depth >= max_depth) return require_tape();
+    }
+    const auto count = static_cast<std::size_t>(node.count) * (node.kind == DomKind::Object ? 2 : 1);
+    if (count >= kDomNullIdx - index || count > output.size() - anchor_index - 1)
+      return require_tape();
+    const auto end = index + static_cast<std::uint32_t>(count);
+    node.next_sibling = end + 1;
+    if (count) node.set_children(index + 1, end);
+    output.reserve(end + 1);
+    output.push_back(node);
+    for (std::size_t i = 1; i <= count; ++i) {
+      auto value = output[anchor_index + i];
+      if (!scalar(value)) return require_tape();
+      value.next_sibling = i == count ? kDomNullIdx : static_cast<std::uint32_t>(index + i + 1);
+      output.push_back(value);
+    }
+  }
+  if (parent != kDomNullIdx) {
+    ++output[parent].count;
+    output[parent].index = index;
+  }
+  has_alias = true;
+  return true;
+}
+
 template <class R, bool Direct>
 inline auto Parser<R, Direct>::parse_reference() -> bool {
-  if constexpr (Direct) return require_tape();
   const auto start = pos++;
   pos = name_end(pos);
   const auto name = in.substr(start + 1, pos - start - 1);
@@ -1533,6 +1622,13 @@ inline auto Parser<R, Direct>::parse_reference() -> bool {
         suffix.starts_with("\xef\xbb\xbf") || suffix.starts_with("\xef\xbf\xbe") ||
         suffix.starts_with("\xef\xbf\xbf"))
       return fail(ErrorCode::invalid_token, "invalid YAML anchor name", start + 1 + i);
+  }
+  if constexpr (Direct) {
+    if (in[start] == '*') return copy_alias(name);
+    if (anchor_index == output.size()) return require_tape();
+    last_anchor = name;
+    anchor_index = output.size();
+    return true;
   }
   if (in[start] == '&') {
     anchors.insert_or_assign(name, anchor_nodes.size());
@@ -2241,7 +2337,7 @@ inline auto Parser<R, Direct>::parse_double_quoted(std::size_t min_indent) -> bo
     return true;
   }
   if constexpr (Direct) {
-    if (defer_escapes(body_start)) return true;
+    if (pending_tag.empty() && defer_escapes(body_start)) return true;
   }
   auto& out = s.scalar_pool();
   // Sample decoded bytes only for strings that actually need the pool.
@@ -2380,7 +2476,9 @@ inline auto Parser<R, Direct>::parse_block_scalar(std::size_t min_indent) -> boo
         out.push_back(' ');
       else
         out.append(breaks - 1, '\n');
-    } else {
+    } else if (breaks == 1) {
+      out.push_back('\n');
+    } else if (breaks) {
       out.append(breaks, '\n');
     }
     skip_to_eol();
@@ -2592,12 +2690,22 @@ inline auto Parser<R, Direct>::try_emit_flow_decimal() -> bool {
     ++end;
   }
   if (end == digits_begin) return false;
+  Event ev;
+  if (end < in.size() && (in[end] == '.' || in[end] == 'e' || in[end] == 'E')) {
+    // A real followed by a sequence separator cannot be a folded scalar
+    // or a mapping key. Use the same conversion as resolve_scalar.
+    double value{};
+    const auto result =
+        std::from_chars(in.data() + start + (in[start] == '+'), in.data() + in.size(), value);
+    if (result.ec != std::errc{} || result.ptr <= in.data() + end) return false;
+    end = static_cast<std::size_t>(result.ptr - in.data());
+    ev.set_scalar(value);
+  } else {
+    ev.set_scalar(negative ? -magnitude : magnitude);
+  }
   auto delimiter = end;
   while (delimiter < in.size() && is_blank(in[delimiter])) ++delimiter;
   if (delimiter == in.size() || (in[delimiter] != ',' && in[delimiter] != ']')) return false;
-
-  Event ev;
-  ev.set_scalar(negative ? -magnitude : magnitude);
   ev.token.set({start, end - start, TokenType::Scalar, static_cast<std::uint8_t>(C::number)});
   emit(ev);
   pos = delimiter;
@@ -2646,8 +2754,20 @@ inline auto Parser<R, Direct>::open_mapping_around_key(std::size_t start, std::s
   if (depth >= max_depth)
     return fail(ErrorCode::depth_limit_exceeded, "YAML container depth", start);
 
-  // Inserting a parent retroactively requires relocatable tape entries.
-  if constexpr (Direct) return require_tape();
+  if constexpr (Direct) {
+    // The outer collection already points at this slot. Replace a single
+    // scalar key with its map header and move the key forward by one.
+    if (begin + 1 != output.size() || !last_anchor.empty()) return require_tape();
+    auto key = output[begin];
+    if (key.is_container()) return require_tape();
+    const auto index = static_cast<std::uint32_t>(begin);
+    output[begin] = {
+        .kind = DomKind::Object, .next_sibling = parent, .count = 1, .index = index + 1};
+    key.next_sibling = index + 2;
+    output.push_back(key);
+    parent = index;
+    return true;
+  }
   // Only a pair needs a mapping event. The key has already been parsed,
   // so inserting before it moves exactly its tape entries by one.
   s.events.insert(s.events.begin() + begin, Event{{start, 0, TokenType::ObjectBegin, 0}, {}});
@@ -2851,7 +2971,22 @@ inline auto Parser<R, Direct>::parse_block_seq(std::size_t seq_indent, std::size
   const auto begin = output.size();
   emit(Event{{pos, 1, TokenType::ArrayBegin, 0}, {}});
   for (;;) {
-    if (!parse_entry_node(seq_indent, depth, EntryKind::sequence)) return false;
+    // With one separator space the child column is known. A nested dash,
+    // block scalar or complete number needs no implicit mapping-key scan.
+    const auto item = pos;
+    if constexpr (Direct) {
+      if (peek(1) == ' ') {
+        pos += 2;
+        if (at_seq_item()) {
+          if (!parse_block_seq(seq_indent + 2, depth + 1)) return false;
+        } else if (peek() == '|' || peek() == '>') {
+          if (!parse_block_scalar(seq_indent + 1)) return false;
+        } else if (!try_emit_line_number(seq_indent + 1)) {
+          pos = item;
+        }
+      }
+    }
+    if (pos == item && !parse_entry_node(seq_indent, depth, EntryKind::sequence)) return false;
     const auto saved = pos;
     const auto indent = skip_trivia_and_indent();
     if (s.failure) return false;
@@ -3205,7 +3340,8 @@ auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::try_decode_
   parser.parse_document(true);
   // The parser emits pool slices in source order. Commit only after the
   // suffix is valid, so a retry can still read the original YAML.
-  const bool success = !parser.declined && !s.failure && !nodes.empty();
+  const bool success =
+      !parser.declined && parser.pending_tag.empty() && !s.failure && !nodes.empty();
   if (success) parser.commit_strings(storage->input().data());
   s.scalar_pool().clear();
   data.arena.swap(s.scalar_pool());
@@ -3214,6 +3350,7 @@ auto EntryInput<yaml::reader_impl::Reader<N, CheckKeys, CheckUtf8>>::try_decode_
     return false;
   }
   data.wire.external = storage->input();
+  data.shared_payloads = parser.has_alias;
   nodes[0].next_sibling = kDomNullIdx;
   out.value() = std::move(dest);
   return true;

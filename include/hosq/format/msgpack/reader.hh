@@ -1104,6 +1104,31 @@ inline constexpr auto dom_scalar_tags = []() -> std::array<::hosq::detail::Scala
   return map;
 }();
 
+inline auto decode_timestamp(const unsigned char* p, std::size_t len, InstantValue& out)
+    -> ErrorCode {
+  InstantValue result;
+  switch (len) {
+    case 4:
+      result.seconds = static_cast<std::int64_t>(load_be(p, 4));
+      break;
+    case 8: {
+      const auto packed = load_be(p, 8);
+      result.nanoseconds = static_cast<std::uint32_t>(packed >> 34);
+      result.seconds = static_cast<std::int64_t>(packed & 0x3ffffffffULL);
+      break;
+    }
+    case 12:
+      result.nanoseconds = static_cast<std::uint32_t>(load_be(p, 4));
+      result.seconds = std::bit_cast<std::int64_t>(load_be(p + 4, 8));
+      break;
+    default:
+      return ErrorCode::invalid_length;
+  }
+  if (result.nanoseconds >= 1000000000) return ErrorCode::out_of_range;
+  out = result;
+  return ErrorCode::ok;
+}
+
 }  // namespace hosq::msgpack::detail
 
 namespace hosq::msgpack::reader_impl {
@@ -1121,40 +1146,16 @@ inline auto Reader<MaxDepth, Storage, CheckKeys, CheckUtf8>::read_semantic(
     return false;
   }
   const auto payload = raw.substr(1);
-  auto uint_at = [&](std::size_t offset, unsigned count) -> auto {
-    std::uint64_t result = 0;
-    for (unsigned i = 0; i < count; ++i)
-      result = (result << 8) | static_cast<unsigned char>(payload[offset + i]);
-    return result;
-  };
-  InstantValue result;
-  switch (payload.size()) {
-    case 4:
-      result.seconds = static_cast<std::int64_t>(uint_at(0, 4));
-      break;
-    case 8: {
-      const auto packed = uint_at(0, 8);
-      result.nanoseconds = static_cast<std::uint32_t>(packed >> 34);
-      result.seconds = static_cast<std::int64_t>(packed & 0x3ffffffffULL);
-      break;
-    }
-    case 12:
-      result.nanoseconds = static_cast<std::uint32_t>(uint_at(0, 4));
-      result.seconds = std::bit_cast<std::int64_t>(uint_at(4, 8));
-      break;
-    default:
-      ::hosq::detail::report_reader_error(*this, s,
-                                          {ErrorCode::invalid_length, s.token.offset,
-                                           "MessagePack timestamp requires 4, 8, or 12 bytes"});
-      return false;
-  }
-  if (result.nanoseconds >= 1000000000) {
-    ::hosq::detail::report_reader_error(*this, s,
-                                        {ErrorCode::out_of_range, s.token.offset,
-                                         "MessagePack timestamp nanoseconds exceed 999999999"});
+  const auto code =
+      detail::decode_timestamp(::hosq::detail::byte_data(payload.data()), payload.size(), output);
+  if (code != ErrorCode::ok) {
+    ::hosq::detail::report_reader_error(
+        *this, s,
+        {code, s.token.offset,
+         code == ErrorCode::invalid_length ? "MessagePack timestamp requires 4, 8, or 12 bytes"
+                                           : "MessagePack timestamp nanoseconds exceed 999999999"});
     return false;
   }
-  output = result;
   return true;
 }
 
@@ -2019,6 +2020,36 @@ auto DecodeDom<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
           p += width;
           return self(self, b >= 0xdeu, n, depth + 1);
         }
+        case 0xc7u:
+        case 0xc8u:
+        case 0xc9u:
+        case 0xd4u:
+        case 0xd5u:
+        case 0xd6u:
+        case 0xd7u:
+        case 0xd8u: {
+          std::uint32_t len = 0;
+          if (b <= 0xc9u) {
+            const auto width = 1u << (b - 0xc7u);
+            if (std::cmp_less(end - p, width)) return false;
+            len = static_cast<std::uint32_t>(msgpack::detail::load_be(p, width));
+            p += width;
+          } else {
+            len = 1u << (b - 0xd4u);
+          }
+          if (std::cmp_less_equal(end - p, len)) return false;
+          const auto tag = *p++;
+          if (tag == 0xffu) {
+            InstantValue instant;
+            if (msgpack::detail::decode_timestamp(p, len, instant) != ErrorCode::ok) return false;
+            ::hosq::detail::capture_binary_pod(data, s, DomKind::Instant, instant);
+          } else {
+            const auto off = ::hosq::detail::capture_slice(data, p, len);
+            push_leaf(DomKind::Extension, tag, len, off);
+          }
+          p += len;
+          return true;
+        }
         default:
           return false;
       }
@@ -2033,8 +2064,12 @@ auto DecodeDom<msgpack::reader_impl::Reader<N, StorageMode, CheckKeys, CheckUtf8
             if (b >= 128 && b < 224) return false;
             value = b < 128 ? b : b - 256;
             return true;
-          });
+          },
+          msgpack::detail::read_int_local<std::int64_t>);
       if (i == count) last = static_cast<std::uint32_t>(data.nodes.size() - 1);
+      if (count - i >= 4 && depth + 1 < eff_max_depth)
+        i += ::hosq::detail::append_float_pairs<0x92, 0xcb>(
+            data.nodes, p, end, static_cast<std::uint32_t>(count - i), last);
       for (; i < count; ++i) {
         last = static_cast<std::uint32_t>(data.nodes.size());
         if (!parse_val()) return false;
