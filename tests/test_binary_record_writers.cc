@@ -110,6 +110,7 @@ TEST(BinaryRecordWriter, DefiniteArrayHeaderBoundariesMatchScalarEncoding) {
   struct Row {
     hosq::Field<"v", types::Bool> flag;
   };
+
   using Pipe = std::remove_cv_t<decltype(encode::value)>;
   auto check = []<class Writer>(const std::vector<Row>& rows) -> void {
     std::string fast, reference;
